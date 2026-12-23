@@ -42,7 +42,8 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config;
 
-    if (error.response?.status === 401 && !originalRequest._retry) {
+    // A failed sign-in is for the login form to show, not an expired session
+    if (error.response?.status === 401 && !originalRequest._retry && originalRequest.url !== '/auth/login') {
       // If the refresh request itself failed, give up immediately
       if (originalRequest.url === '/auth/refresh') {
         processQueue(error, null);

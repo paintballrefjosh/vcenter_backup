@@ -1,5 +1,8 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
+import api from '../services/api';
 import { WsMessage } from '../types';
+
+const CLOSE_UNAUTHORIZED = 4401;
 
 type WsStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
@@ -29,14 +32,16 @@ export function useWebSocket<T = unknown>(endpoint: string): UseWebSocketReturn<
 
     ws.onopen = () => {
       if (!isMountedRef.current) return;
-      setStatus('connected');
-      retryCountRef.current = 0;
+      ws.send(JSON.stringify({ type: 'auth', token: localStorage.getItem('access_token') }));
     };
 
     ws.onmessage = (event) => {
       if (!isMountedRef.current) return;
       try {
         const message: WsMessage<T> = JSON.parse(event.data);
+        // The server only sends anything once it has accepted the token
+        setStatus('connected');
+        retryCountRef.current = 0;
         if (message.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong' }));
           return;
@@ -54,10 +59,16 @@ export function useWebSocket<T = unknown>(endpoint: string): UseWebSocketReturn<
       setStatus('error');
     };
 
-    ws.onclose = () => {
+    ws.onclose = async (event) => {
       if (!isMountedRef.current) return;
       setStatus('disconnected');
       wsRef.current = null;
+
+      if (event.code === CLOSE_UNAUTHORIZED) {
+        // Any API call renews an expired token, or sends the user to the login page
+        await api.get('/auth/me').catch(() => {});
+        if (!isMountedRef.current) return;
+      }
 
       // Exponential backoff: 1s, 2s, 4s, 8s, 16s, max 30s
       const delay = Math.min(1000 * Math.pow(2, retryCountRef.current), 30000);

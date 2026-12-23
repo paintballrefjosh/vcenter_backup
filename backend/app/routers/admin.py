@@ -1,16 +1,13 @@
 import asyncio
-import json
 import os
 import subprocess
-import uuid
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional
-from app.database import get_db, AsyncSessionLocal
-from app.services.auth import get_current_user, get_current_admin
+from app.database import get_db
+from app.services.auth import get_current_admin
 from app.services.storage import encrypt_value, storage_service
-from app.websockets.manager import admin_manager
 from app.models.settings import GeneralSetting, BackupTarget, AlertConfig, AlertType
 from app.models.vcenter import VCenterServer
 from app.schemas.settings import (
@@ -21,7 +18,6 @@ from app.schemas.settings import (
 )
 from app.schemas.vcenter import VCenterCreate, VCenterUpdate, VCenterRead
 from app.models.user import User
-from app.config import settings
 
 
 # ── Directory browsing helpers ────────────────────────────────────────────────
@@ -405,8 +401,10 @@ async def update_vcenter_server(
     if not server:
         raise HTTPException(status_code=404, detail="vCenter server not found")
     update_data = data.model_dump(exclude_unset=True)
-    if "password" in update_data and update_data["password"]:
+    if update_data.get("password"):
         update_data["password"] = encrypt_value(update_data["password"])
+    else:
+        update_data.pop("password", None)  # blank → keep existing
     for field, value in update_data.items():
         setattr(server, field, value)
     await db.commit()
@@ -482,29 +480,3 @@ async def delete_alert(
         raise HTTPException(status_code=404, detail="Alert config not found")
     await db.delete(alert)
     await db.commit()
-
-
-# ---- WebSocket ----
-
-@router.websocket("/ws/admin")
-async def websocket_admin(websocket: WebSocket):
-    client_id = str(uuid.uuid4())
-    await admin_manager.connect(websocket, client_id)
-    try:
-        while True:
-            try:
-                data = await asyncio.wait_for(
-                    websocket.receive_text(),
-                    timeout=settings.WS_HEARTBEAT_INTERVAL,
-                )
-                msg = json.loads(data)
-                if msg.get("type") == "pong":
-                    pass
-            except asyncio.TimeoutError:
-                await admin_manager.send_ping(client_id)
-            except Exception:
-                break
-    except WebSocketDisconnect:
-        pass
-    finally:
-        admin_manager.disconnect(client_id)

@@ -1,4 +1,5 @@
 import React from 'react';
+import { useAuth } from '../../hooks/useAuth';
 import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -12,10 +13,11 @@ const navItems = [
   { label: 'Dashboard', to: '/',         icon: LayoutDashboard, end: true },
   { label: 'Backups',   to: '/backups',  icon: Archive,         end: false },
   { label: 'Job Log',   to: '/job-log',  icon: ScrollText,      end: false },
-  { label: 'Settings',  to: '/settings', icon: Settings,        end: false },
+  { label: 'Settings',  to: '/settings', icon: Settings,        end: false, adminOnly: true },
 ];
 
 export default function Sidebar() {
+  const { user } = useAuth();
   return (
     <aside className="w-64 bg-gray-900 border-r border-gray-800 flex flex-col min-h-screen">
       {/* Logo */}
@@ -29,7 +31,7 @@ export default function Sidebar() {
 
       {/* Nav */}
       <nav className="flex-1 px-3 py-4 space-y-1">
-        {navItems.map((item) => (
+        {navItems.filter((item) => !item.adminOnly || user?.is_admin).map((item) => (
           <NavLink
             key={item.label}
             to={item.to}

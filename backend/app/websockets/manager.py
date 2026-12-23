@@ -3,15 +3,58 @@ import json
 from datetime import datetime, timezone
 from typing import Dict, Optional
 from fastapi import WebSocket
+from app.database import AsyncSessionLocal
+from app.services.auth import user_from_token
+
+AUTH_TIMEOUT = 10
+CLOSE_UNAUTHORIZED = 4401
 
 
 class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[str, WebSocket] = {}
 
-    async def connect(self, websocket: WebSocket, client_id: str):
+    async def connect(self, websocket: WebSocket, client_id: str) -> Optional[str]:
+        """
+        Accept a connection and wait for its first message, which must be
+        {"type": "auth", "token": "<access token>"}. The token isn't taken from
+        the URL because URLs end up in logs.
+
+        Returns the token, or None if the connection was refused and closed.
+        """
         await websocket.accept()
+        try:
+            msg = json.loads(await asyncio.wait_for(websocket.receive_text(), AUTH_TIMEOUT))
+            token = msg["token"] if msg.get("type") == "auth" else None
+        except Exception:
+            token = None
+        if not isinstance(token, str) or not await self._valid(token):
+            await self.refuse(websocket, client_id)
+            return None
         self.active_connections[client_id] = websocket
+        return token
+
+    @staticmethod
+    async def _valid(token: str) -> bool:
+        async with AsyncSessionLocal() as db:
+            return await user_from_token(db, token, "access") is not None
+
+    async def still_allowed(self, websocket: WebSocket, client_id: str, token: str) -> bool:
+        """
+        Check again on an open connection. Closes it once the token has expired
+        or been revoked; the page then reconnects with a fresh one.
+        """
+        if await self._valid(token):
+            return True
+        await self.refuse(websocket, client_id)
+        return False
+
+    async def refuse(self, websocket: WebSocket, client_id: str) -> None:
+        self.disconnect(client_id)
+        try:
+            await websocket.close(code=CLOSE_UNAUTHORIZED)
+        except Exception:
+            pass
 
     def disconnect(self, client_id: str):
         self.active_connections.pop(client_id, None)
@@ -28,7 +71,7 @@ class ConnectionManager:
             return
         message = self._build_message(message_type, data)
         disconnected = []
-        for client_id, ws in self.active_connections.items():
+        for client_id, ws in list(self.active_connections.items()):
             try:
                 await ws.send_text(message)
             except Exception:
@@ -56,4 +99,3 @@ class ConnectionManager:
 
 dashboard_manager = ConnectionManager()
 backup_manager = ConnectionManager()
-admin_manager = ConnectionManager()

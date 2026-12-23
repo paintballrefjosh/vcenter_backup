@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from typing import List, Optional
 from app.database import get_db, AsyncSessionLocal
-from app.services.auth import get_current_user
+from app.services.auth import get_current_admin, get_current_user
 from app.services.vcenter import vcenter_service
 from app.services.backup import backup_service
 from app.websockets.manager import backup_manager
@@ -50,7 +50,7 @@ async def list_groups(
 @router.post("/groups", response_model=BackupGroupRead, status_code=status.HTTP_201_CREATED)
 async def create_group(
     data: BackupGroupCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     group = BackupGroup(**data.model_dump())
@@ -64,7 +64,7 @@ async def create_group(
 async def update_group(
     group_id: int,
     data: BackupGroupUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(BackupGroup).where(BackupGroup.id == group_id))
@@ -81,7 +81,7 @@ async def update_group(
 @router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_group(
     group_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(BackupGroup).where(BackupGroup.id == group_id))
@@ -104,7 +104,7 @@ async def list_assignments(
 @router.post("/assignments", response_model=VMBackupAssignmentRead, status_code=status.HTTP_201_CREATED)
 async def create_assignment(
     data: VMBackupAssignmentCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     assignment = VMBackupAssignment(**data.model_dump())
@@ -142,7 +142,7 @@ async def run_assignment_backup(
 async def update_assignment(
     assignment_id: int,
     data: VMBackupAssignmentUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(VMBackupAssignment).where(VMBackupAssignment.id == assignment_id))
@@ -158,7 +158,7 @@ async def update_assignment(
 @router.delete("/assignments/{assignment_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_assignment(
     assignment_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(select(VMBackupAssignment).where(VMBackupAssignment.id == assignment_id))
@@ -183,7 +183,7 @@ async def list_jobs(
 @router.post("/jobs/{job_id}/stop", response_model=BackupJobRead)
 async def stop_job(
     job_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Mark a pending or running job as failed (cancelled)."""
@@ -207,7 +207,7 @@ async def stop_job(
 @router.delete("/jobs/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_job(
     job_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Delete a backup job record and remove its files from the target storage."""
@@ -228,7 +228,7 @@ async def delete_job(
 @router.post("/jobs/{job_id}/compact")
 async def compact_job(
     job_id: int,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Punch holes over zero-filled blocks in the backup files (local/NFS only)."""
@@ -242,7 +242,7 @@ async def compact_job(
 async def restore_from_job(
     job_id: int,
     body: RestoreRequest = RestoreRequest(),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Create a restore job from a successful backup job. Optionally restore into another VM."""
@@ -296,6 +296,9 @@ async def retry_job(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    existing = await db.get(BackupJob, job_id)
+    if existing and existing.type == JobType.restore and not current_user.is_admin:
+        raise HTTPException(status_code=403, detail="Only administrators can run a restore")
     try:
         job = await backup_service.retry_job(db, job_id)
     except ValueError as e:
@@ -308,9 +311,11 @@ async def retry_job(
 @router.websocket("/ws/backups")
 async def websocket_backups(websocket: WebSocket):
     client_id = str(uuid.uuid4())
-    await backup_manager.connect(websocket, client_id)
+    token = await backup_manager.connect(websocket, client_id)
+    if not token:
+        return
     try:
-        while True:
+        while await backup_manager.still_allowed(websocket, client_id, token):
             async with AsyncSessionLocal() as db:
                 try:
                     jobs = await backup_service.get_all_jobs(db, limit=50)

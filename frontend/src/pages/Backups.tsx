@@ -10,6 +10,7 @@ import {
   VMHealth,
 } from '../types';
 import api from '../services/api';
+import { useAuth } from '../hooks/useAuth';
 import BackupGroupForm from '../components/Backups/BackupGroupForm';
 import NewBackupModal from '../components/Backups/NewBackupModal';
 import EditAssignmentModal from '../components/Backups/EditAssignmentModal';
@@ -31,6 +32,7 @@ function LastJobIcon({ status }: { status: string }) {
 }
 
 export default function Backups() {
+  const isAdmin = !!useAuth().user?.is_admin;
   const [vms, setVMs] = useState<VMInfo[]>([]);
   const [groups, setGroups] = useState<BackupGroup[]>([]);
   const [jobs, setJobs] = useState<BackupJob[]>([]);
@@ -59,8 +61,8 @@ export default function Backups() {
         api.get<BackupGroup[]>('/backups/groups'),
         api.get<BackupJob[]>('/backups/jobs'),
         api.get<VMBackupAssignment[]>('/backups/assignments'),
-        api.get<VCenterServer[]>('/admin/vcenter-servers'),
-        api.get<BackupTarget[]>('/admin/backup-targets'),
+        isAdmin ? api.get<VCenterServer[]>('/admin/vcenter-servers') : { data: [] as VCenterServer[] },
+        isAdmin ? api.get<BackupTarget[]>('/admin/backup-targets') : api.get<BackupTarget[]>('/dashboard/storage'),
         api.get<VMHealth[]>('/dashboard/vm-health'),
       ]);
       setVMs(vmsRes.data);
@@ -233,9 +235,9 @@ export default function Backups() {
                 {assignments.length} VM{assignments.length !== 1 ? 's' : ''}
               </span>
             </div>
-            <button onClick={() => setShowNewBackup(true)} className="btn-primary flex items-center gap-2 text-sm">
+            {isAdmin && (<button onClick={() => setShowNewBackup(true)} className="btn-primary flex items-center gap-2 text-sm">
               <Plus className="w-4 h-4" /> New Backup
-            </button>
+            </button>)}
           </div>
 
           {loading ? (
@@ -246,12 +248,12 @@ export default function Backups() {
             <div className="flex-1 flex flex-col items-center justify-center text-center py-12">
               <Server className="w-10 h-10 text-gray-700 mb-3" />
               <p className="text-gray-500 text-sm">No VMs configured for backup.</p>
-              <button
+              {isAdmin && (<button
                 onClick={() => setShowNewBackup(true)}
                 className="mt-3 text-sm text-primary-400 hover:text-primary-300 transition-colors"
               >
                 + Add your first VM
-              </button>
+              </button>)}
             </div>
           ) : (
             <div className="flex-1 overflow-y-auto space-y-2">
@@ -277,7 +279,7 @@ export default function Backups() {
                       <div className="min-w-0">
                         <div className="text-sm font-medium text-white truncate">{assignment.vm_name}</div>
                         <div className="text-xs text-gray-500 truncate mt-0.5">
-                          {vc?.name ?? 'Unknown vCenter'}
+                          {vc?.name ?? vms.find((v) => v.vm_id === assignment.vm_id)?.vcenter_name ?? 'Unknown vCenter'}
                           {group && (
                             <>
                               <span className="mx-1 text-gray-700">·</span>
@@ -305,20 +307,20 @@ export default function Backups() {
                       >
                         <Play className="w-3.5 h-3.5" />
                       </button>
-                      <button
+                      {isAdmin && (<button
                         onClick={() => setEditAssignment(assignment)}
                         className="p-1.5 text-gray-500 hover:text-gray-200 hover:bg-gray-800 rounded transition-colors"
                         title="Edit"
                       >
                         <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
+                      </button>)}
+                      {isAdmin && (<button
                         onClick={() => setDeleteAssignment(assignment)}
                         className="p-1.5 text-gray-500 hover:text-red-400 hover:bg-gray-800 rounded transition-colors"
                         title="Remove"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      </button>)}
                     </div>
                   </div>
                 );
@@ -331,12 +333,12 @@ export default function Backups() {
         <div className="card flex flex-col">
           <div className="flex items-center justify-between mb-3">
             <h3 className="text-base font-semibold text-white">Backup Groups</h3>
-            <button
+            {isAdmin && (<button
               onClick={() => setShowGroupForm(true)}
               className="btn-primary flex items-center gap-2 text-sm"
             >
               <Plus className="w-4 h-4" /> New Group
-            </button>
+            </button>)}
           </div>
 
           <div className="flex-1 overflow-y-auto space-y-2">
@@ -346,12 +348,12 @@ export default function Backups() {
               <div className="flex-1 flex flex-col items-center justify-center text-center py-12">
                 <Archive className="w-10 h-10 text-gray-700 mb-3" />
                 <p className="text-gray-500 text-sm">No backup groups yet.</p>
-                <button
+                {isAdmin && (<button
                   onClick={() => setShowGroupForm(true)}
                   className="mt-3 text-sm text-primary-400 hover:text-primary-300 transition-colors"
                 >
                   + Create your first group
-                </button>
+                </button>)}
               </div>
             ) : (
               groups.map((group) => {
@@ -376,20 +378,20 @@ export default function Backups() {
                       </div>
                     </div>
                     <div className="flex gap-1 shrink-0">
-                      <button
+                      {isAdmin && (<button
                         onClick={() => setEditGroup(group)}
                         className="p-1.5 text-gray-500 hover:text-gray-200 hover:bg-gray-800 rounded transition-colors"
                         title="Edit"
                       >
                         <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                      <button
+                      </button>)}
+                      {isAdmin && (<button
                         onClick={() => setDeleteGroup(group)}
                         className="p-1.5 text-gray-500 hover:text-red-400 hover:bg-gray-800 rounded transition-colors"
                         title="Delete"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      </button>)}
                     </div>
                   </div>
                 );

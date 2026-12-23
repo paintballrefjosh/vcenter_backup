@@ -2,10 +2,16 @@
 
 Base URL: `http://<host>/api`
 
-All endpoints except `POST /api/auth/login` require a JWT bearer token:
+All endpoints except `POST /api/auth/login` and `POST /api/auth/refresh` require a JWT bearer token:
 ```
 Authorization: Bearer <token>
 ```
+
+Users who aren't administrators can view everything on the Dashboard, Backups and Job Log pages, run a backup and retry a failed one. Everything else returns 403.
+
+After 5 failed sign-ins for a username (or 20 in total) from one address within 15 minutes, further attempts return 429 with a `Retry-After` header.
+
+WebSocket connections must send `{"type": "auth", "token": "<access token>"}` as their first message. They are closed with code 4401 if the token is missing, invalid or expired.
 
 ---
 
@@ -492,25 +498,6 @@ Update an alert configuration.
 Delete an alert configuration.
 
 **Response 204:** No content.
-
----
-
-### WebSocket /ws/admin
-Real-time alert notifications.
-
-**Server → Client:**
-```json
-{
-  "type": "alert",
-  "data": {
-    "alert_type": "backup_failed",
-    "message": "Backup failed for vm web-server-01: Connection timeout",
-    "severity": "error",
-    "job_id": 42
-  },
-  "timestamp": "2024-01-01T02:30:00Z"
-}
-```
 
 ---
 

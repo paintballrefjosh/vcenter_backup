@@ -7,6 +7,7 @@ import { RefreshCw, AlertCircle, WifiOff, Loader2, OctagonX, Trash2, RotateCcw, 
 import Toast from '../components/UI/Toast';
 import { formatDateTime } from '../utils/format';
 import { useTimezone } from '../context/TimezoneContext';
+import { useAuth } from '../hooks/useAuth';
 
 function formatSpeed(bps: number): string {
   if (bps <= 0) return '—';
@@ -122,6 +123,7 @@ export default function JobLog() {
   const [filesBrowse, setFilesBrowse] = useState<{ job: BackupJob; files: BackupFileEntry[] | null } | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
   const { timezone } = useTimezone();
+  const isAdmin = !!useAuth().user?.is_admin;
 
   const { data: wsData, status: wsStatus } = useWebSocket<WsBackupPayload>('/ws/backups');
 
@@ -728,7 +730,7 @@ export default function JobLog() {
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex items-center gap-1 justify-end">
-                            {isActive && (
+                            {isAdmin && isActive && (
                               <button
                                 onClick={() => handleStop(job)}
                                 disabled={!!busy}
@@ -741,7 +743,7 @@ export default function JobLog() {
                                 }
                               </button>
                             )}
-                            {job.status === 'failed' && (
+                            {job.status === 'failed' && (isAdmin || job.type !== 'restore') && (
                               <button
                                 onClick={() => handleRetry(job)}
                                 disabled={!!busy}
@@ -754,7 +756,7 @@ export default function JobLog() {
                                 }
                               </button>
                             )}
-                            {job.status === 'success' && (
+                            {isAdmin && job.status === 'success' && (
                               <button
                                 onClick={() => handleCompact(job)}
                                 disabled={!!busy}
@@ -777,7 +779,7 @@ export default function JobLog() {
                                 <FolderOpen className="w-3.5 h-3.5" />
                               </button>
                             )}
-                            {job.status === 'success' && job.type !== 'restore' && (
+                            {isAdmin && job.status === 'success' && job.type !== 'restore' && (
                               <button
                                 onClick={() => setRestoreConfirm(job)}
                                 disabled={!!busy}
@@ -790,7 +792,7 @@ export default function JobLog() {
                                 }
                               </button>
                             )}
-                            {!isActive && (
+                            {isAdmin && !isActive && (
                               <button
                                 onClick={() => handleDelete(job)}
                                 disabled={!!busy}

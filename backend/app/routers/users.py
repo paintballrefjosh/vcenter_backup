@@ -53,6 +53,8 @@ async def update_user(
     user = result.scalar_one_or_none()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    if user.id == current_user.id and (data.is_admin is False or data.is_active is False):
+        raise HTTPException(status_code=400, detail="You can't remove your own admin access")
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(user, field, value)
     await db.commit()
@@ -88,6 +90,7 @@ async def update_user_password(
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
     user.hashed_password = get_password_hash(data.password)
+    user.token_version += 1  # sign out sessions opened with the old password
     await db.commit()
     await db.refresh(user)
     return user

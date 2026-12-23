@@ -112,7 +112,7 @@ All WebSocket messages are JSON with the following envelope:
 
 ```json
 {
-  "type": "dashboard_update | backup_status | alert | pong",
+  "type": "dashboard_update | backup_status | ping",
   "data": { ... },
   "timestamp": "2024-01-01T00:00:00Z"
 }
@@ -124,7 +124,6 @@ All WebSocket messages are JSON with the following envelope:
 |----------|--------------|---------|
 | `/ws/dashboard` | `dashboard_update` | Every 15s (configurable) |
 | `/ws/backups` | `backup_status` | On job state change |
-| `/ws/admin` | `alert` | On alert trigger |
 
 ### Dashboard Update Payload
 

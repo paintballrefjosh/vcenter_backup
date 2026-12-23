@@ -108,9 +108,11 @@ async def vm_health(
 @router.websocket("/ws/dashboard")
 async def websocket_dashboard(websocket: WebSocket):
     client_id = str(uuid.uuid4())
-    await dashboard_manager.connect(websocket, client_id)
+    token = await dashboard_manager.connect(websocket, client_id)
+    if not token:
+        return
     try:
-        while True:
+        while await dashboard_manager.still_allowed(websocket, client_id, token):
             # Send heartbeat and dashboard data
             async with AsyncSessionLocal() as db:
                 try:

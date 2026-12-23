@@ -120,3 +120,7 @@ async def init_db():
             "ALTER TABLE backup_jobs MODIFY COLUMN type "
             "ENUM('full','incremental','restore') NOT NULL"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE users "
+            "ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 0"
+        ))

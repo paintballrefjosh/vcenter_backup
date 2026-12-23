@@ -135,7 +135,8 @@ A dedicated modal for changing any user's password without requiring the current
 
 ### Protections
 - Admins cannot delete their own account
-- Non-admin users are blocked from all admin/user endpoints with 403 responses
+- Non-admin users are blocked from all admin/user endpoints, and from restoring, stopping or deleting jobs and changing groups or assignments, with 403 responses
+- Changing a user's password signs out their other sessions
 
 ---
 

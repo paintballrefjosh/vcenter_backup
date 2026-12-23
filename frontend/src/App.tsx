@@ -26,7 +26,7 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 }
 
 function AppRoutes() {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
 
   return (
     <Routes>
@@ -45,7 +45,7 @@ function AppRoutes() {
         <Route index element={<Dashboard />} />
         <Route path="backups" element={<Backups />} />
         <Route path="job-log" element={<JobLog />} />
-        <Route path="settings/*" element={<Admin />} />
+        <Route path="settings/*" element={user?.is_admin ? <Admin /> : <Navigate to="/" replace />} />
         {/* Legacy redirect */}
         <Route path="admin/*" element={<Navigate to="/settings" replace />} />
         <Route path="users" element={<Navigate to="/settings/users" replace />} />

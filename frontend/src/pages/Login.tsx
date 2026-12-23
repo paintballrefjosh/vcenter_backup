@@ -19,8 +19,13 @@ export default function Login() {
     try {
       await login({ username, password });
       navigate('/');
-    } catch {
-      setError('Invalid username or password');
+    } catch (e: unknown) {
+      const res = (e as { response?: { status?: number; data?: { detail?: string } } })?.response;
+      setError(
+        res?.status === 429 && res.data?.detail ? res.data.detail
+          : res?.status === 401 ? 'Invalid username or password'
+          : 'Could not sign in. Please try again.'
+      );
     } finally {
       setLoading(false);
     }
@@ -56,7 +61,6 @@ export default function Login() {
                 required
                 autoFocus
                 autoComplete="username"
-                placeholder="admin"
               />
             </div>
 
@@ -97,12 +101,6 @@ export default function Login() {
               )}
             </button>
           </form>
-
-          <div className="mt-6 pt-5 border-t border-gray-800 text-center">
-            <p className="text-xs text-gray-600">
-              Default credentials: <span className="font-mono text-gray-400">admin / admin</span>
-            </p>
-          </div>
         </div>
       </div>
     </div>

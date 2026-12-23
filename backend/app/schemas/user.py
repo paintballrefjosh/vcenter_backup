@@ -32,10 +32,6 @@ class UserRead(UserBase):
     model_config = {"from_attributes": True}
 
 
-class TokenData(BaseModel):
-    username: Optional[str] = None
-
-
 class Token(BaseModel):
     access_token: str
     refresh_token: str
