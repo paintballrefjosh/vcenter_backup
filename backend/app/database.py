@@ -158,3 +158,20 @@ async def init_db():
             "ALTER TABLE backup_jobs "
             "ADD COLUMN IF NOT EXISTS scheduled BOOLEAN NOT NULL DEFAULT FALSE"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS has_checksums BOOLEAN NOT NULL DEFAULT FALSE"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS checked_at DATETIME"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS damage VARCHAR(1024)"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('backup_check_days', '7', "
+            "'Check stored backups for damage every this many days (0 = never)')"
+        ))

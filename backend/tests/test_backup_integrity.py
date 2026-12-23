@@ -101,7 +101,7 @@ async def test_backup_is_complete_and_snapshot_removed(env):
     job = await env.run()
     assert job.status == JobStatus.success, job.error_message
     assert env.data(job) == env.store.files[VM.F]      # incl. trailing zeros
-    assert sorted(os.listdir(env.folder(job))) == ['web-flat.vmdk', 'web.vmdk', 'web.vmx']
+    assert sorted(os.listdir(env.folder(job))) == ['SHA256SUMS', 'web-flat.vmdk', 'web.vmdk', 'web.vmx']
     assert job.size_bytes >= MB
     assert env.vm.snaps == []
 

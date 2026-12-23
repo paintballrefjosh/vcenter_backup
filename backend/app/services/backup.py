@@ -357,6 +357,8 @@ class BackupService:
         self._restore_sources: dict[int, int] = {}
         # Active jobs the user wants to end. Read by the threads that copy.
         self._stopping: set[int] = set()
+        # Backups being checked for damage. They must not be deleted meanwhile.
+        self.checking: set[int] = set()
 
     async def stop_job(self, db: AsyncSession, job_id: int) -> None:
         """
@@ -420,15 +422,15 @@ class BackupService:
             for key in [k for k, owner in self._busy_vms.items() if owner == job_id]:
                 del self._busy_vms[key]
 
-    async def backups_being_restored(self, db: AsyncSession) -> set[int]:
-        """IDs of backups that a queued or running restore depends on."""
+    async def backups_in_use(self, db: AsyncSession) -> set[int]:
+        """IDs of backups that a check, or a queued or running restore, depends on."""
         result = await db.execute(
             select(BackupJob.source_job_id).where(
                 BackupJob.type == JobType.restore,
                 BackupJob.status.in_([JobStatus.pending, JobStatus.running]),
                 BackupJob.source_job_id.is_not(None),
             ))
-        return set(result.scalars().all()) | set(self._restore_sources.values())
+        return set(result.scalars().all()) | set(self._restore_sources.values()) | self.checking
 
     @staticmethod
     def _storage_for(target: BackupTarget, job: BackupJob, prev_job: Optional[BackupJob] = None):
@@ -499,7 +501,7 @@ class BackupService:
             counts[s] = result.scalar() or 0
 
         recent_result = await db.execute(
-            select(BackupJob).order_by(BackupJob.created_at.desc()).limit(20)
+            select(BackupJob).order_by(BackupJob.id.desc()).limit(20)
         )
         recent_jobs = recent_result.scalars().all()
 
@@ -670,7 +672,8 @@ class BackupService:
                     ).order_by(BackupJob.end_time.desc()).limit(1)
                 )
                 prev_job = prev_job_result.scalar_one_or_none()
-                if prev_job and prev_job.cbt_change_ids:
+                # Never build on a damaged backup
+                if prev_job and prev_job.cbt_change_ids and not prev_job.damage:
                     try:
                         prev_record = json.loads(prev_job.cbt_change_ids)
                     except ValueError:
@@ -743,6 +746,7 @@ class BackupService:
             cbt_record = transfer.build_cbt_record(disks) if group.use_cbt else None
             job.cbt_change_ids = json.dumps(cbt_record) if cbt_record else None
             job.verified = True
+            job.has_checksums = True
             await db.commit()
 
         except Exception as e:
@@ -855,7 +859,8 @@ class BackupService:
                 continue
             good = (await db.execute(select(BackupJob.id).where(
                 *of_vm, BackupJob.group_id == a.group_id, BackupJob.type != JobType.restore,
-                BackupJob.status == JobStatus.success, BackupJob.verified.is_(True)).limit(1))).first()
+                BackupJob.status == JobStatus.success, BackupJob.verified.is_(True),
+                BackupJob.damage.is_(None)).limit(1))).first()
             db.add(BackupJob(
                 group_id=a.group_id, vm_name=a.vm_name, vm_id=a.vm_id, vcenter_id=a.vcenter_id,
                 status=JobStatus.pending, type=JobType.incremental if good else JobType.full))
@@ -969,6 +974,7 @@ class BackupService:
             raise ValueError("This job is still ending. Try again in a moment.")
         job.status = JobStatus.pending
         job.error_message = None
+        job.has_checksums, job.checked_at, job.damage = False, None, None
         job.scheduled = False  # asked for by hand, so it needn't wait for backup hours
         job.start_time = None
         job.end_time = None
@@ -1336,9 +1342,9 @@ class BackupService:
         Enforces both max_backups count and retention_days age, whichever is stricter.
         Only applies to completed (success) non-restore jobs.
 
-        Never deletes a VM's newest backup or its newest verified backup, however
+        Never deletes a VM's newest backup or its newest good backup, however
         old, so a VM whose backups stop working keeps something to restore from.
-        Backups in use by a restore are left for a later pass.
+        Backups in use by a restore or check are left for a later pass.
         """
         from datetime import timedelta
 
@@ -1378,11 +1384,11 @@ class BackupService:
 
         if jobs:
             to_delete.discard(jobs[0].id)
-        newest_verified = next((j for j in jobs if j.verified), None)
-        if newest_verified:
-            to_delete.discard(newest_verified.id)
+        newest_good = next((j for j in jobs if j.verified and not j.damage), None)
+        if newest_good:
+            to_delete.discard(newest_good.id)
         if to_delete:
-            to_delete -= await self.backups_being_restored(db)
+            to_delete -= await self.backups_in_use(db)
 
         for jid in to_delete:
             try:
@@ -1439,7 +1445,7 @@ class BackupService:
     async def get_all_jobs(
         self, db: AsyncSession, limit: int = 100, offset: int = 0, vm_name: Optional[str] = None
     ) -> List[BackupJob]:
-        q = select(BackupJob).order_by(BackupJob.created_at.desc())
+        q = select(BackupJob).order_by(BackupJob.id.desc())
         if vm_name:
             q = q.where(BackupJob.vm_name == vm_name)
         else:

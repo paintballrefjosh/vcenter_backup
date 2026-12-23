@@ -73,6 +73,10 @@ class BackupJob(Base):
     # Every file was size-checked and no disk was assumed unchanged. False for
     # backups made before those checks existed: their disks may hold old data.
     verified = Column(Boolean, default=False, server_default="0", nullable=False)
+    # The backup has a list of checksums, so it can be checked for damage
+    has_checksums = Column(Boolean, default=False, server_default="0", nullable=False)
+    checked_at = Column(DateTime(timezone=True), nullable=True)
+    damage = Column(String(1024), nullable=True)  # what the last check found wrong
     restore_vm_name = Column(String(255), nullable=True)
     restore_datastore = Column(String(255), nullable=True)
     # Created by the schedule, so it only starts in its group's backup hours

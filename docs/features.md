@@ -77,6 +77,22 @@ cd job_123/web-flat.vmdk.pieces && cat * > /somewhere/web-flat.vmdk
 
 Copying a backup folder elsewhere copies the shared pieces in full, unless the tool preserves hard links (such as `rsync -H`).
 
+### Damage Checks
+Every backup has a list of checksums, `SHA256SUMS`, made from the data as it arrived. The application compares the stored backups with it every 7 days, or as often as `backup_check_days` in General Settings says (0 turns it off).
+
+- All backups of a VM are checked together, and data they share is read once
+- On an SSH target the server does the reading itself, at low priority. On SMB everything is read over the network
+- Checks only run while no backup or restore does, and pause when one starts
+- "Check for damage" under a VM's backups checks them as soon as possible
+- A damaged backup is marked and reported as a Backup Problem. It no longer counts as a good backup, and the next one doesn't build on it. It can still be restored, after a warning
+- Backups made before checksums existed are not checked. Neither are the parts an incremental backup reused from one of those, until the next full backup
+
+To check a backup without this application:
+
+```
+cd job_123 && sha256sum -c SHA256SUMS
+```
+
 ### VM Assignment
 "Add VMs" on a group adds one or more VMs and queues their first full backup. VMs already in the group are not offered; VMs in another group are marked.
 
