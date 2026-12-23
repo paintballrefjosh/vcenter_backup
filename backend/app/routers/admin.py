@@ -7,10 +7,13 @@ from sqlalchemy import select
 from typing import List, Optional
 from app.database import get_db
 from app.services.auth import get_current_admin
-from app.services.storage import encrypt_value, storage_service
-from app.models.settings import GeneralSetting, BackupTarget, AlertConfig, AlertType
+from app.services.storage import (
+    encrypt_value, fetch_host_key, host_key_fingerprint, storage_service,
+)
+from app.models.settings import GeneralSetting, BackupTarget, AlertConfig, TargetType
 from app.models.vcenter import VCenterServer
 from app.schemas.settings import (
+    HostKeyApproval, HostKeyRead,
     GeneralSettingRead, GeneralSettingUpdate,
     BackupTargetCreate, BackupTargetUpdate, BackupTargetRead,
     AlertConfigRead, AlertConfigUpdate,
@@ -153,7 +156,8 @@ def _browse_smb(host: str, username: Optional[str], password: Optional[str], pat
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-def _browse_ssh(host: str, username: Optional[str], password: Optional[str], path: str) -> BrowseResult:
+def _browse_ssh(host: str, username: Optional[str], password: Optional[str], path: str,
+                host_key: Optional[str]) -> BrowseResult:
     """Browse directories on a remote server via SFTP/SSH."""
     if not host:
         raise HTTPException(status_code=400, detail="Host is required for SSH browsing")
@@ -169,7 +173,7 @@ def _browse_ssh(host: str, username: Optional[str], password: Optional[str], pat
     password = password or ""
 
     try:
-        client = _ssh_connect(host, username, password)
+        client = _ssh_connect(host, username, password, host_key or fetch_host_key(host))
         sftp = client.open_sftp()
 
         browse_path = path if path else "/"
@@ -291,6 +295,8 @@ async def update_backup_target(
             del update_data["password"]  # blank → keep existing
 
     location_changed = any(k in update_data for k in ("path", "host", "type"))
+    if any(k in update_data and update_data[k] != getattr(target, k) for k in ("host", "type")):
+        target.host_key = None  # another server: learn its identity
     for field, value in update_data.items():
         setattr(target, field, value)
 
@@ -327,10 +333,56 @@ async def validate_backup_target(
     return storage_service._target_to_read(target)
 
 
+async def _ssh_target(db: AsyncSession, target_id: int) -> BackupTarget:
+    target = await db.get(BackupTarget, target_id)
+    if not target or target.type != TargetType.ssh:
+        raise HTTPException(status_code=404, detail="SSH target not found")
+    return target
+
+
+async def _presented_key(target: BackupTarget) -> str:
+    kind = target.host_key.split(" ")[0] if target.host_key else None
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, fetch_host_key, target.host or "", kind)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not connect to {target.host}: {e}")
+
+
+@router.get("/backup-targets/{target_id}/host-key", response_model=HostKeyRead)
+async def read_host_key(
+    target_id: int,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """The identity the server has right now, which may not be the approved one."""
+    key = await _presented_key(await _ssh_target(db, target_id))
+    return HostKeyRead(type=key.split(" ")[0], fingerprint=host_key_fingerprint(key))
+
+
+@router.post("/backup-targets/{target_id}/host-key", response_model=BackupTargetRead)
+async def approve_host_key(
+    target_id: int,
+    data: HostKeyApproval,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Trust the server's new identity, if it still is the one that was reviewed."""
+    target = await _ssh_target(db, target_id)
+    key = await _presented_key(target)
+    if host_key_fingerprint(key) != data.fingerprint:
+        raise HTTPException(status_code=409, detail="The server's identity changed again. Review it once more.")
+    target.host_key = key
+    target.is_active, target.validation_error = await storage_service.validate_target(target)
+    await db.commit()
+    await db.refresh(target)
+    return storage_service._target_to_read(target)
+
+
 @router.post("/backup-targets/browse", response_model=BrowseResult)
 async def browse_backup_target(
     data: BrowseRequest,
     current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
 ):
     """Browse directories for a backup target — local filesystem, NFS exports, or SMB shares."""
     loop = asyncio.get_event_loop()
@@ -343,8 +395,12 @@ async def browse_backup_target(
             None, lambda: _browse_smb(data.host or "", data.username, data.password, data.path)
         )
     elif data.type == "ssh":
+        # A server that a target already uses has to be that same server
+        known = (await db.execute(select(BackupTarget.host_key).where(
+            BackupTarget.type == TargetType.ssh, BackupTarget.host == data.host,
+            BackupTarget.host_key.is_not(None)).limit(1))).scalar_one_or_none()
         return await loop.run_in_executor(
-            None, lambda: _browse_ssh(data.host or "", data.username, data.password, data.path)
+            None, lambda: _browse_ssh(data.host or "", data.username, data.password, data.path, known)
         )
     else:
         raise HTTPException(status_code=400, detail=f"Browsing not supported for type: {data.type}")

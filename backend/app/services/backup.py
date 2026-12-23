@@ -456,8 +456,9 @@ class BackupService:
         path = f"{base}/{folder(job)}"
         prev_path = f"{base}/{folder(prev_job)}" if prev_job else None
         if target.type == TargetType.ssh:
+            host_key = target.host_key
             return path, lambda: transfer.SSHDestination(
-                host, username, password, path, prev_path)
+                host, username, password, host_key, path, prev_path)
         if target.type in (TargetType.local, TargetType.nfs):
             return path, lambda: transfer.LocalDestination(path, prev_path)
         raise Exception(f"{target.type.value} targets are not supported")
@@ -913,11 +914,12 @@ class BackupService:
             host = target.host or ""
             username = target.username or ""
             password = decrypt_value(target.password) if target.password else ""
+            host_key = target.host_key
             remote_dir = f"{(target.path or '').rstrip('/')}/{safe_name}/job_{job.id}"
 
             def _list_ssh():
                 import stat as _stat
-                client = _ssh_connect(host, username, password)
+                client = _ssh_connect(host, username, password, host_key)
                 try:
                     sftp = client.open_sftp()
                     try:
@@ -1077,11 +1079,12 @@ class BackupService:
             host = target.host or ""
             username = target.username or ""
             password = decrypt_value(target.password) if target.password else ""
+            host_key = target.host_key
             job_remote_dir = f"{(target.path or '').rstrip('/')}/{safe_name}/job_{job.id}"
 
             def _delete_ssh():
                 try:
-                    client = _ssh_connect(host, username, password)
+                    client = _ssh_connect(host, username, password, host_key)
                 except Exception as e:
                     print(f"Warning: SSH connect failed for job {job_id} file deletion: {e}")
                     return

@@ -2,7 +2,10 @@ import io
 import os
 import re
 import uuid
+import asyncio
 import base64
+import hashlib
+import socket
 import shutil
 import subprocess
 import tempfile
@@ -154,13 +157,68 @@ def _get_smb_disk_usage_sync(host: str, username: str, password: str, path: str)
     return 0, 0
 
 
-def _ssh_connect(host: str, username: str, password: str):
-    """Return a connected paramiko SSHClient or raise with a descriptive message."""
+SSH_PORT = 22
+IDENTITY_CHANGED = "The server's identity has changed"
+
+
+def _parse_host_key(host_key: str):
     import paramiko
+    kind, data = host_key.split(" ", 1)
+    return paramiko.PKey.from_type_string(kind, base64.b64decode(data))
+
+
+def host_key_fingerprint(host_key: str) -> str:
+    """As ssh and ssh-keygen show it."""
+    digest = hashlib.sha256(base64.b64decode(host_key.split(" ", 1)[1])).digest()
+    return "SHA256:" + base64.b64encode(digest).decode().rstrip("=")
+
+
+def fetch_host_key(host: str, kind: Optional[str] = None) -> str:
+    """
+    The public key a server identifies itself with. Doesn't sign in. A server
+    can have several; `kind` asks for that type if it has one.
+    """
+    import paramiko
+    sock = socket.create_connection((host, SSH_PORT), timeout=15)
+    transport = paramiko.Transport(sock)
+    try:
+        if kind:
+            options = transport.get_security_options()
+            # RSA keys are used with several signature types
+            wanted = [t for t in options.key_types if t == kind or (kind == "ssh-rsa" and t.startswith("rsa-"))]
+            options.key_types = wanted + [t for t in options.key_types if t not in wanted]
+        transport.start_client(timeout=15)
+        key = transport.get_remote_server_key()
+        return f"{key.get_name()} {key.get_base64()}"
+    finally:
+        transport.close()
+
+
+def _ssh_connect(host: str, username: str, password: str, host_key: Optional[str]):
+    """
+    Return a connected paramiko SSHClient or raise with a descriptive message.
+    The password is only sent to a server that has this host key.
+    """
+    import paramiko
+    if not host_key:
+        raise OSError(f"The identity of {host} isn't known yet. It is learned when the target is next tested.")
     client = paramiko.SSHClient()
-    client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    client.connect(host, username=username, password=password, timeout=15,
-                   look_for_keys=False, allow_agent=False)
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    key = _parse_host_key(host_key)
+    name = host if SSH_PORT == 22 else f"[{host}]:{SSH_PORT}"
+    client.get_host_keys().add(name, key.get_name(), key)
+    try:
+        client.connect(host, port=SSH_PORT, username=username, password=password, timeout=15,
+                       look_for_keys=False, allow_agent=False)
+    except paramiko.SSHException as e:
+        client.close()
+        # Also raised, as a plain SSHException, if it no longer has a key of this type
+        if isinstance(e, paramiko.BadHostKeyException) or "not found in known_hosts" in str(e):
+            raise OSError(
+                f"{IDENTITY_CHANGED}. {host} may have been replaced or reinstalled, or another machine "
+                "is answering in its place. The password was not sent. If you expected this, approve "
+                "the new identity under Settings > Backup Targets.") from e
+        raise
     return client
 
 
@@ -192,7 +250,7 @@ def _sftp_rm_recursive(sftp, path: str) -> None:
     sftp.rmdir(path)
 
 
-def _validate_ssh_sync(host: str, username: str, password: str, path: str) -> Tuple[bool, Optional[str]]:
+def _validate_ssh_sync(host: str, username: str, password: str, path: str, host_key: Optional[str]) -> Tuple[bool, Optional[str]]:
     """SSH/SFTP write/read/delete test."""
     try:
         import paramiko  # noqa: F401
@@ -209,7 +267,7 @@ def _validate_ssh_sync(host: str, username: str, password: str, path: str) -> Tu
     client = None
     sftp = None
     try:
-        client = _ssh_connect(host, username, password)
+        client = _ssh_connect(host, username, password, host_key)
         sftp = client.open_sftp()
         _sftp_makedirs(sftp, path)
         with sftp.file(test_path, 'wb') as f:
@@ -240,12 +298,13 @@ def _validate_ssh_sync(host: str, username: str, password: str, path: str) -> Tu
                 pass
 
 
-def _get_ssh_disk_usage_sync(host: str, username: str, password: str, path: str) -> Tuple[int, int]:
+def _get_ssh_disk_usage_sync(host: str, username: str, password: str, path: str,
+                             host_key: Optional[str]) -> Tuple[int, int]:
     """Returns (total_bytes, used_bytes) for a remote path via SSH df. Returns (0, 0) on failure."""
     import shlex
     client = None
     try:
-        client = _ssh_connect(host, username, password)
+        client = _ssh_connect(host, username, password, host_key)
         _, stdout, _ = client.exec_command(f"df -B1 {shlex.quote(path)}")
         output = stdout.read().decode()
         # df -B1: Filesystem  1B-blocks  Used  Available  Use%  Mountpoint
@@ -276,7 +335,6 @@ class StorageService:
             return False, "No path configured for this target"
 
         if target.type == TargetType.smb:
-            import asyncio
             host = target.host or ""
             username = target.username or ""
             password = decrypt_value(target.password) if target.password else ""
@@ -286,13 +344,20 @@ class StorageService:
             )
 
         if target.type == TargetType.ssh:
-            import asyncio
             host = target.host or ""
             username = target.username or ""
             password = decrypt_value(target.password) if target.password else ""
+            path = target.path
             loop = asyncio.get_event_loop()
+            if not target.host_key:
+                # First contact: from now on it has to be this server
+                try:
+                    target.host_key = await loop.run_in_executor(None, fetch_host_key, host)
+                except Exception as e:
+                    return False, f"Could not connect to {host}: {e}"
+            host_key = target.host_key
             return await loop.run_in_executor(
-                None, lambda: _validate_ssh_sync(host, username, password, target.path)
+                None, lambda: _validate_ssh_sync(host, username, password, path, host_key)
             )
 
         # Local / NFS — local filesystem test
@@ -341,7 +406,8 @@ class StorageService:
                 host = target.host or ""
                 username = target.username or ""
                 password = decrypt_value(target.password) if target.password else ""
-                total_bytes, used_bytes = _get_ssh_disk_usage_sync(host, username, password, target.path)
+                total_bytes, used_bytes = _get_ssh_disk_usage_sync(
+                    host, username, password, target.path, target.host_key)
             else:
                 try:
                     usage = shutil.disk_usage(target.path)
@@ -366,7 +432,23 @@ class StorageService:
             used_bytes=used_bytes,
             utilization_percent=utilization,
             validation_error=target.validation_error,
+            host_key_type=target.host_key.split(" ")[0] if target.host_key else None,
+            host_key_fingerprint=host_key_fingerprint(target.host_key) if target.host_key else None,
+            identity_changed=(target.validation_error or "").startswith(IDENTITY_CHANGED),
         )
+
+    async def learn_host_keys(self, db: AsyncSession) -> None:
+        """Learn the identity of SSH targets from before it was checked."""
+        targets = (await db.execute(select(BackupTarget).where(
+            BackupTarget.type == TargetType.ssh, BackupTarget.host_key.is_(None)))).scalars().all()
+        for target in targets:
+            try:
+                target.host_key = await asyncio.get_running_loop().run_in_executor(
+                    None, fetch_host_key, target.host or "")
+                print(f"Learned the identity of {target.name}: {host_key_fingerprint(target.host_key)}")
+            except Exception as e:
+                print(f"Could not learn the identity of {target.name}: {e}")
+        await db.commit()
 
     async def check_and_update_all_targets(self, db: AsyncSession) -> List[BackupTargetRead]:
         """

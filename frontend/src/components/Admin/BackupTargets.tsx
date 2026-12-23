@@ -1,11 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { BackupTarget, BackupTargetCreate, TargetType } from '../../types';
 import api from '../../services/api';
-import {
+import { Fingerprint,
   Plus, Pencil, Trash2, HardDrive, Cloud, Server, Folder, Terminal,
   X, RefreshCw, AlertCircle, ChevronRight, ChevronLeft,
   FolderOpen, Loader2,
 } from 'lucide-react';
+import IdentityModal from './IdentityModal';
 import Toast from '../UI/Toast';
 
 const typeIcon = (type: TargetType) => {
@@ -383,6 +384,7 @@ export default function BackupTargets() {
   const [targets, setTargets] = useState<BackupTarget[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [identityOf, setIdentityOf] = useState<BackupTarget | null>(null);
   const [editTarget, setEditTarget] = useState<BackupTarget | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
@@ -442,6 +444,19 @@ export default function BackupTargets() {
   return (
     <div>
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
+      {identityOf && (
+        <IdentityModal
+          target={identityOf}
+          onClose={() => setIdentityOf(null)}
+          onApproved={(updated) => {
+            setTargets((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+            setIdentityOf(null);
+            setToast(updated.is_active
+              ? { message: 'New identity approved, target is active', type: 'success' }
+              : { message: `Identity approved, but the target failed its test: ${updated.validation_error}`, type: 'error' });
+          }}
+        />
+      )}
       {(showForm || editTarget) && (
         <TargetForm
           target={editTarget}
@@ -506,8 +521,18 @@ export default function BackupTargets() {
               {target.validation_error && (
                 <div className="mt-3 flex items-start gap-2 text-xs text-red-400 bg-red-900/20 border border-red-800/50 rounded-lg p-2">
                   <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
-                  <span className="break-all">{target.validation_error}</span>
+                  <span className="break-words min-w-0">{target.validation_error}</span>
                 </div>
+              )}
+              {target.type === 'ssh' && (
+                <button
+                  onClick={() => setIdentityOf(target)}
+                  className={`mt-2 flex items-center gap-1.5 max-w-full text-xs transition-colors ${
+                    target.identity_changed ? 'text-red-400 hover:text-red-300 font-medium' : 'text-gray-500 hover:text-gray-300'}`}
+                >
+                  <Fingerprint className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{target.identity_changed ? 'Review new identity' : target.host_key_fingerprint ?? 'Identity not known yet'}</span>
+                </button>
               )}
               <div className="mt-2 flex items-center justify-between">
                 <span className={`text-xs font-medium ${target.is_active ? 'text-green-400' : 'text-red-400'}`}>

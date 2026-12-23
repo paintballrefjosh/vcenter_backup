@@ -390,6 +390,8 @@ async def lifespan(app: FastAPI):
     # Startup
     await init_db()
     await create_default_admin()
+    async with AsyncSessionLocal() as db:
+        await storage_service.learn_host_keys(db)  # before any job needs it
     await reset_stuck_jobs()
     poller_task = asyncio.create_task(background_poller())
     executor_task = asyncio.create_task(job_executor())

@@ -39,12 +39,24 @@ class BackupTargetUpdate(BaseModel):
     is_active: Optional[bool] = None
 
 
+class HostKeyRead(BaseModel):
+    type: str
+    fingerprint: str
+
+
+class HostKeyApproval(BaseModel):
+    fingerprint: str
+
+
 class BackupTargetRead(BackupTargetBase):
     id: int
     total_bytes: int
     used_bytes: int
     utilization_percent: float = 0.0
     validation_error: Optional[str] = None
+    host_key_type: Optional[str] = None
+    host_key_fingerprint: Optional[str] = None
+    identity_changed: bool = False
 
     model_config = {"from_attributes": True}
 
