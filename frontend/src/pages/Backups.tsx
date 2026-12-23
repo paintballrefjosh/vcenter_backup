@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
 import {
-  BackupGroup, BackupGroupCreate, BackupTarget, VMBackupAssignment, VMHealth, VMInfo,
+  BackupGroup, BackupGroupCreate, BackupJob, BackupTarget, VMBackupAssignment, VMHealth, VMInfo,
 } from '../types';
 import api, { apiError } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
 import { formatBytes, formatDistanceToNow } from '../utils/format';
 import BackupGroupForm from '../components/Backups/BackupGroupForm';
 import AddVMsModal, { isSystemVM, vmKey } from '../components/Backups/AddVMsModal';
+import RestoreModal from '../components/Backups/RestoreModal';
+import VMBackups from '../components/Backups/VMBackups';
 import EditAssignmentModal from '../components/Backups/EditAssignmentModal';
 import ConfirmDeleteModal from '../components/UI/ConfirmDeleteModal';
 import Toast from '../components/UI/Toast';
@@ -111,7 +112,11 @@ export default function Backups() {
   const [onlyProblems, setOnlyProblems] = useState(false);
   const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
 
+  const [openVMs, setOpenVMs] = useState<Set<number>>(new Set()); // assignments showing their backups
+  const [backupsVersion, setBackupsVersion] = useState(0);
+
   // Dialogs
+  const [restoring, setRestoring] = useState<BackupJob | null>(null);
   const [adding, setAdding] = useState<{ group: BackupGroup | null; vm?: VMInfo } | null>(null);
   const [groupForm, setGroupForm] = useState<{ group: BackupGroup | null } | null>(null);
   const [moving, setMoving] = useState<VMBackupAssignment | null>(null);
@@ -200,6 +205,11 @@ export default function Backups() {
     if (!next.delete(key)) next.add(key);
     saveCollapsed(next);
   };
+  const toggleVM = (id: number) => setOpenVMs((prev) => {
+    const next = new Set(prev);
+    if (!next.delete(id)) next.add(id);
+    return next;
+  });
   const keys = [...groups.map((g) => String(g.id)), UNPROTECTED];
   const allCollapsed = keys.every((k) => collapsed.has(k));
 
@@ -291,6 +301,17 @@ export default function Backups() {
           loadingVMs={loadingVMs}
           onClose={() => setAdding(null)}
           onSubmit={addVMs}
+        />
+      )}
+      {restoring && (
+        <RestoreModal
+          job={restoring}
+          onClose={() => setRestoring(null)}
+          onQueued={(target) => {
+            setRestoring(null);
+            setBackupsVersion((v) => v + 1);
+            setToast({ message: `Restore queued for ${target}`, type: 'success' });
+          }}
         />
       )}
       {groupForm && (
@@ -437,44 +458,58 @@ export default function Backups() {
                   <ul className="border-t border-gray-800 pl-6 pr-2 py-1">
                     {shown.length === 0 && <li className="py-3 pl-4 text-sm text-gray-500">No VMs in this group yet.</li>}
                     {shown.map(({ assignment, health: h, state, text, detail }) => (
-                      <li key={assignment.id} className={ROW}>
-                        <StateIcon state={state} />
-                        <div className="min-w-0 flex-1">
-                          <Link
-                            to={`/job-log?vm=${encodeURIComponent(assignment.vm_name)}`}
-                            title="Show backups and restore"
-                            className="text-sm text-gray-100 hover:text-primary-300 hover:underline break-words"
+                      <li key={assignment.id}>
+                        <div className={ROW}>
+                          <button
+                            onClick={() => toggleVM(assignment.id)}
+                            aria-expanded={openVMs.has(assignment.id)}
+                            title="Show backups"
+                            className="flex items-center gap-3 min-w-0 flex-1 text-left"
                           >
-                            {assignment.vm_name}
-                          </Link>
-                          {detail && <div className="text-xs text-gray-500 truncate" title={detail}>{detail}</div>}
+                            {chevron(openVMs.has(assignment.id))}
+                            <StateIcon state={state} />
+                            <span className="min-w-0">
+                              <span className="block text-sm text-gray-100 break-words">{assignment.vm_name}</span>
+                              {detail && <span className="block text-xs text-gray-500 truncate" title={detail}>{detail}</span>}
+                            </span>
+                          </button>
+                          <div className={`text-xs text-right shrink-0 ${
+                            state === 'failed' ? 'text-red-400' : state === 'warning' ? 'text-amber-400'
+                              : state === 'running' ? 'text-blue-400' : 'text-gray-400'}`}
+                          >
+                            {text}
+                            {state === 'ok' && !!h?.last_backup_bytes && (
+                              <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)}</span>
+                            )}
+                          </div>
+                          <div className="flex gap-1 shrink-0">
+                            {state !== 'running' && h?.latest_job?.status !== 'pending' && (
+                              <IconButton label={`Back up ${assignment.vm_name} now`} onClick={() => runNow(assignment)} hover="hover:text-green-400">
+                                <Play className="w-3.5 h-3.5" />
+                              </IconButton>
+                            )}
+                            {isAdmin && groups.length > 1 && (
+                              <IconButton label={`Move ${assignment.vm_name} to another group`} onClick={() => setMoving(assignment)} hover="hover:text-gray-200">
+                                <ArrowRightLeft className="w-3.5 h-3.5" />
+                              </IconButton>
+                            )}
+                            {isAdmin && (
+                              <IconButton label={`Remove ${assignment.vm_name} from group`} onClick={() => setRemoving(assignment)} hover="hover:text-red-400">
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </IconButton>
+                            )}
+                          </div>
                         </div>
-                        <div className={`text-xs text-right shrink-0 ${
-                          state === 'failed' ? 'text-red-400' : state === 'warning' ? 'text-amber-400'
-                            : state === 'running' ? 'text-blue-400' : 'text-gray-400'}`}
-                        >
-                          {text}
-                          {state === 'ok' && !!h?.last_backup_bytes && (
-                            <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)}</span>
-                          )}
-                        </div>
-                        <div className="flex gap-1 shrink-0">
-                          {state !== 'running' && h?.latest_job?.status !== 'pending' && (
-                            <IconButton label={`Back up ${assignment.vm_name} now`} onClick={() => runNow(assignment)} hover="hover:text-green-400">
-                              <Play className="w-3.5 h-3.5" />
-                            </IconButton>
-                          )}
-                          {isAdmin && groups.length > 1 && (
-                            <IconButton label={`Move ${assignment.vm_name} to another group`} onClick={() => setMoving(assignment)} hover="hover:text-gray-200">
-                              <ArrowRightLeft className="w-3.5 h-3.5" />
-                            </IconButton>
-                          )}
-                          {isAdmin && (
-                            <IconButton label={`Remove ${assignment.vm_name} from group`} onClick={() => setRemoving(assignment)} hover="hover:text-red-400">
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </IconButton>
-                          )}
-                        </div>
+                        {openVMs.has(assignment.id) && (
+                          <div className="border-l border-gray-800 pl-[4.25rem] pr-2">
+                            <VMBackups
+                              assignment={assignment}
+                              canRestore={isAdmin}
+                              onRestore={setRestoring}
+                              refresh={backupsVersion}
+                            />
+                          </div>
+                        )}
                       </li>
                     ))}
                   </ul>

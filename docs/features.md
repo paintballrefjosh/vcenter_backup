@@ -43,7 +43,7 @@ Progress bars per backup target showing:
 - Each VM shows its last good backup, and whether it is running, failed, overdue, needs checking or no longer in vCenter. Only verified backups count as good
 - Search by VM or group name, or show only what needs attention
 - "Not backed up" lists the VMs that are in no group
-- A VM's name links to its backups in the Job Log, where it can be restored
+- Clicking a VM shows its backups, where an administrator can restore one, and the progress of a restore
 
 ### Backup Groups
 Create and manage named backup policies:
