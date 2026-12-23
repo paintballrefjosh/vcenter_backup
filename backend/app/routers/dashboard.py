@@ -13,6 +13,7 @@ from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager
 from app.models.user import User
 from app.models.backup import BackupJob, BackupGroup, VMBackupAssignment, JobStatus, JobType
+from app.models.settings import GeneralSetting
 from app.config import settings
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
@@ -43,6 +44,17 @@ async def get_storage(
 ):
     targets = await storage_service.get_all_targets(db)
     return targets
+
+
+@router.get("/timezone")
+async def get_timezone(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The display timezone. The other settings are only readable by administrators."""
+    result = await db.execute(
+        select(GeneralSetting.value).where(GeneralSetting.key == "timezone"))
+    return {"timezone": result.scalar_one_or_none()}
 
 
 @router.get("/vm-health")

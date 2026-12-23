@@ -73,7 +73,8 @@ async def test_every_route_needs_a_login(c):
 
 async def test_viewers_can_look_but_not_change(c):
     h = await c.headers('viewer')
-    for path in ('/api/backups/jobs', '/api/backups/groups', '/api/dashboard/overview'):
+    for path in ('/api/backups/jobs', '/api/backups/groups', '/api/dashboard/overview',
+                 '/api/dashboard/timezone'):
         assert (await c.http.get(path, headers=h)).status_code == 200
     for method, path in [
         ('POST', '/api/backups/jobs/1/restore'), ('POST', '/api/backups/jobs/1/stop'),

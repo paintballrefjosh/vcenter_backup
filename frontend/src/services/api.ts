@@ -36,6 +36,11 @@ const processQueue = (error: unknown, token: string | null = null) => {
   failedQueue = [];
 };
 
+// Loading the login page again while on it would reload it forever
+const goToLogin = () => {
+  if (window.location.pathname !== '/login') window.location.href = '/login';
+};
+
 // Response interceptor: handle 401 and token refresh
 api.interceptors.response.use(
   (response: AxiosResponse) => response,
@@ -49,14 +54,14 @@ api.interceptors.response.use(
         processQueue(error, null);
         localStorage.removeItem('access_token');
         localStorage.removeItem('refresh_token');
-        window.location.href = '/login';
+        goToLogin();
         return Promise.reject(error);
       }
 
       const refreshToken = localStorage.getItem('refresh_token');
       if (!refreshToken) {
         localStorage.removeItem('access_token');
-        window.location.href = '/login';
+        goToLogin();
         return Promise.reject(error);
       }
 
@@ -84,7 +89,7 @@ api.interceptors.response.use(
         processQueue(refreshError, null);
         localStorage.removeItem('access_token');
         localStorage.removeItem('refresh_token');
-        window.location.href = '/login';
+        goToLogin();
         return Promise.reject(refreshError);
       } finally {
         isRefreshing = false;

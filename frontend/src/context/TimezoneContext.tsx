@@ -1,6 +1,6 @@
 import React, { createContext, useState, useEffect, useContext, ReactNode } from 'react';
 import api from '../services/api';
-import { GeneralSetting } from '../types';
+import { useAuth } from '../hooks/useAuth';
 
 const DEFAULT_TZ = 'America/Chicago';
 
@@ -17,14 +17,14 @@ export const TimezoneContext = createContext<TimezoneContextType>({
 export function TimezoneProvider({ children }: { children: ReactNode }) {
   const [timezone, setTimezone] = useState(DEFAULT_TZ);
 
+  const { isAuthenticated } = useAuth();
+
   useEffect(() => {
-    api.get<GeneralSetting[]>('/admin/settings')
-      .then(res => {
-        const s = res.data.find(s => s.key === 'timezone');
-        if (s?.value) setTimezone(s.value);
-      })
+    if (!isAuthenticated) return;
+    api.get<{ timezone: string | null }>('/dashboard/timezone')
+      .then(res => { if (res.data.timezone) setTimezone(res.data.timezone); })
       .catch(() => {});
-  }, []);
+  }, [isAuthenticated]);
 
   return (
     <TimezoneContext.Provider value={{ timezone, setTimezone }}>
