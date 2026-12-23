@@ -766,6 +766,7 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
     def on_bytes(n: int) -> None:
         if tracker:
             tracker.bytes_done += n
+            tracker.check()
 
     def on_linked(n: int) -> None:
         on_bytes(n)
@@ -878,6 +879,7 @@ def run_restore(source: DatastoreSource, storage, items: List[RestoreItem], trac
     def on_bytes(n: int) -> None:
         if tracker:
             tracker.bytes_done += n
+            tracker.check()
 
     for item in items:
         reader = storage.open_read(item.backup_name)

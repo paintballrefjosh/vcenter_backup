@@ -201,20 +201,17 @@ async def stop_job(
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Mark a pending or running job as failed (cancelled)."""
-    result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
-    job = result.scalar_one_or_none()
+    """
+    Stop a pending or running job. A running job stays running with
+    stop_requested set until its copy has ended and it has cleaned up.
+    """
+    job = await db.get(BackupJob, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.status not in (JobStatus.pending, JobStatus.running):
-        raise HTTPException(status_code=400, detail="Job is not pending or running")
-    from app.models.backup import JobStatus as JS
-    job.status = JS.failed
-    job.error_message = "Cancelled by user"
-    job.progress_message = None
-    from datetime import datetime, timezone
-    job.end_time = datetime.now(timezone.utc)
-    await db.commit()
+    try:
+        await backup_service.stop_job(db, job_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     await db.refresh(job)
     return job
 
@@ -230,6 +227,8 @@ async def delete_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.status == JobStatus.running:
+        raise HTTPException(status_code=400, detail="The job is still running. Stop it first.")
     if job_id in await backup_service.backups_being_restored(db):
         raise HTTPException(status_code=400, detail="A restore is using this backup")
     try:

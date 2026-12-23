@@ -7,6 +7,7 @@ import { useAuth } from '../hooks/useAuth';
 import { formatBytes, formatDistanceToNow } from '../utils/format';
 import BackupGroupForm from '../components/Backups/BackupGroupForm';
 import AddVMsModal, { isSystemVM, vmKey } from '../components/Backups/AddVMsModal';
+import StopJobModal from '../components/Backups/StopJobModal';
 import RestoreModal from '../components/Backups/RestoreModal';
 import VMBackups from '../components/Backups/VMBackups';
 import EditAssignmentModal from '../components/Backups/EditAssignmentModal';
@@ -14,7 +15,7 @@ import ConfirmDeleteModal from '../components/UI/ConfirmDeleteModal';
 import Toast from '../components/UI/Toast';
 import {
   AlertTriangle, Archive, ArrowRightLeft, CheckCircle2, ChevronRight, Clock, Loader2,
-  Pencil, Play, Plus, Search, ShieldOff, Trash2, XCircle,
+  OctagonX, Pencil, Play, Plus, Search, ShieldOff, Trash2, XCircle,
 } from 'lucide-react';
 
 const POLL_MS = 10_000;
@@ -39,6 +40,7 @@ function describe(health: VMHealth | undefined, missing: boolean): Pick<Row, 'st
   const job = health?.latest_job;
   const last = health?.last_backup_time ? `Last good backup ${formatDistanceToNow(health.last_backup_time)}` : 'No good backup yet';
   if (job?.status === 'running') {
+    if (job.stop_requested) return { state: 'running', text: 'Stopping' };
     const percent = job.total_size_bytes > 0 ? Math.min(100, Math.floor((job.size_bytes / job.total_size_bytes) * 100)) : null;
     return { state: 'running', text: percent === null ? 'Backing up' : `Backing up, ${percent}%` };
   }
@@ -116,6 +118,7 @@ export default function Backups() {
   const [backupsVersion, setBackupsVersion] = useState(0);
 
   // Dialogs
+  const [stopping, setStopping] = useState<Row | null>(null);
   const [restoring, setRestoring] = useState<BackupJob | null>(null);
   const [adding, setAdding] = useState<{ group: BackupGroup | null; vm?: VMInfo } | null>(null);
   const [groupForm, setGroupForm] = useState<{ group: BackupGroup | null } | null>(null);
@@ -303,6 +306,15 @@ export default function Backups() {
           onSubmit={addVMs}
         />
       )}
+      {stopping?.health?.latest_job && (
+        <StopJobModal
+          job={stopping.health.latest_job}
+          vmName={stopping.assignment.vm_name}
+          onClose={() => setStopping(null)}
+          onStopped={refreshHealth}
+          onError={(message) => setToast({ message, type: 'error' })}
+        />
+      )}
       {restoring && (
         <RestoreModal
           job={restoring}
@@ -457,7 +469,10 @@ export default function Backups() {
                 {open && (
                   <ul className="border-t border-gray-800 pl-6 pr-2 py-1">
                     {shown.length === 0 && <li className="py-3 pl-4 text-sm text-gray-500">No VMs in this group yet.</li>}
-                    {shown.map(({ assignment, health: h, state, text, detail }) => (
+                    {shown.map((row) => {
+                      const { assignment, health: h, state, text, detail } = row;
+                      const active = h?.latest_job?.status === 'running' || h?.latest_job?.status === 'pending';
+                      return (
                       <li key={assignment.id}>
                         <div className={ROW}>
                           <button
@@ -483,7 +498,12 @@ export default function Backups() {
                             )}
                           </div>
                           <div className="flex gap-1 shrink-0">
-                            {state !== 'running' && h?.latest_job?.status !== 'pending' && (
+                            {isAdmin && active && !h?.latest_job?.stop_requested && (
+                              <IconButton label={`Stop the backup of ${assignment.vm_name}`} onClick={() => setStopping(row)} hover="hover:text-red-400">
+                                <OctagonX className="w-3.5 h-3.5" />
+                              </IconButton>
+                            )}
+                            {!active && (
                               <IconButton label={`Back up ${assignment.vm_name} now`} onClick={() => runNow(assignment)} hover="hover:text-green-400">
                                 <Play className="w-3.5 h-3.5" />
                               </IconButton>
@@ -511,7 +531,8 @@ export default function Backups() {
                           </div>
                         )}
                       </li>
-                    ))}
+                      );
+                    })}
                   </ul>
                 )}
               </section>

@@ -69,6 +69,7 @@ class BackupJob(Base):
     verified = Column(Boolean, default=False, server_default="0", nullable=False)
     restore_vm_name = Column(String(255), nullable=True)
     restore_datastore = Column(String(255), nullable=True)
+    stop_requested = Column(Boolean, default=False, server_default="0", nullable=False)
     restore_power_on = Column(Boolean, default=False, server_default="0", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 

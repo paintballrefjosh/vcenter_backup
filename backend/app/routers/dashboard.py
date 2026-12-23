@@ -133,6 +133,7 @@ async def vm_health(
                 "size_bytes": latest.size_bytes or 0,
                 "total_size_bytes": latest.total_size_bytes or 0,
                 "error_message": latest.error_message,
+                "stop_requested": latest.stop_requested,
             } if latest else None,
         })
 

@@ -63,6 +63,7 @@ class BackupJobRead(BaseModel):
     verified: bool = False
     restore_vm_name: Optional[str] = None
     restore_datastore: Optional[str] = None
+    stop_requested: bool = False
     restore_power_on: bool = False
     created_at: datetime
 

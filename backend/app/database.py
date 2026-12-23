@@ -134,3 +134,7 @@ async def init_db():
             "('backup_complete', FALSE, 80), ('backup_failed', TRUE, 80), "
             "('storage_warning', TRUE, 80), ('vcenter_disconnected', TRUE, 80)"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS stop_requested BOOLEAN NOT NULL DEFAULT FALSE"
+        ))

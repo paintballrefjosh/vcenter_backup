@@ -12,7 +12,7 @@ from app.models.settings import AlertConfig, AlertType, GeneralSetting
 from app.services.alerts import notify, resolve
 from app.services.auth import get_password_hash
 from app.services.vcenter import vcenter_service
-from app.services.backup import backup_service
+from app.services.backup import CANCELLED_MESSAGE, PARTIAL_RESTORE_MESSAGE, backup_service
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
 from app.routers import auth, dashboard, backups, admin, notifications, users
@@ -323,6 +323,21 @@ async def reset_stuck_jobs():
         )
         stuck = result.scalars().all()
         for job in stuck:
+            if job.stop_requested:
+                # It was being stopped, so it must not start again
+                job.status = JobStatus.failed
+                job.end_time = datetime.utcnow()
+                job.progress_message = None
+                job.error_message = CANCELLED_MESSAGE
+                if job.type == JobType.restore:
+                    # No telling how far it got
+                    job.error_message += f" | {PARTIAL_RESTORE_MESSAGE}"
+                else:
+                    try:
+                        await backup_service.delete_job_files(db, job.id)
+                    except Exception as e:
+                        print(f"Could not delete partial files of job {job.id}: {e}")
+                continue
             job.status = JobStatus.pending
             job.progress_message = None
             print(f"Reset stuck running job {job.id} ({job.vm_name}) → pending")

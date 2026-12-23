@@ -81,6 +81,10 @@ Shows all backup jobs with:
 - VM name, backup type, status, size, start time
 - Retry button for failed jobs (re-queues the job as pending)
 
+### Stopping a Job
+- Stopping a backup ends the copy within seconds, removes its snapshot and deletes what was copied. Until that is done the job shows "Stopping..."
+- Stopping a restore while it is overwriting disks leaves the VM powered off and unusable until it is restored again
+
 ### Restore
 Restores the contents of a VM's disks from a successful backup, into the original VM or another VM with matching disks.
 - The backup and the VM are checked first. Nothing is changed unless every disk has a match of the same size.

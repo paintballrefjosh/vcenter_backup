@@ -8,9 +8,10 @@ interface Props {
   onCancel: () => void;
   loading?: boolean;
   confirmLabel?: string;
+  loadingLabel?: string;
 }
 
-export default function ConfirmDeleteModal({ title, message, onConfirm, onCancel, loading, confirmLabel = 'Delete' }: Props) {
+export default function ConfirmDeleteModal({ title, message, onConfirm, onCancel, loading, confirmLabel = 'Delete', loadingLabel = 'Deleting...' }: Props) {
   return (
     <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 p-4">
       <div className="bg-gray-900 border border-gray-700 rounded-xl w-full max-w-sm shadow-2xl">
@@ -31,7 +32,7 @@ export default function ConfirmDeleteModal({ title, message, onConfirm, onCancel
               disabled={loading}
               className="flex-1 px-4 py-2 bg-red-600 hover:bg-red-500 text-white text-sm font-medium rounded-lg transition-colors disabled:opacity-50"
             >
-              {loading ? 'Deleting...' : confirmLabel}
+              {loading ? loadingLabel : confirmLabel}
             </button>
           </div>
         </div>

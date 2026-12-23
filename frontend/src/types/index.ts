@@ -116,6 +116,7 @@ export interface BackupJob {
   restore_vm_name: string | null;
   restore_datastore: string | null;
   restore_power_on: boolean;
+  stop_requested: boolean;
   created_at: string;
 }
 
@@ -231,6 +232,7 @@ export interface VMHealth {
     size_bytes: number;
     total_size_bytes: number;
     error_message: string | null;
+    stop_requested: boolean;
   } | null;
 }
 
