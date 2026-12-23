@@ -44,7 +44,7 @@ async def test_restore_replaces_disk_contents_only(env):
     job = await restore(env, good)
     assert job.status == JobStatus.success, job.error_message
     assert env.store.files[VM.F] == b'A' * MB + bytes(MB)
-    assert puts == [VM.F] and job.size_bytes == 2 * MB
+    assert puts == [VM.F] and job.size_bytes == job.total_size_bytes == 2 * MB
     assert env.vm.runtime.powerState == 'poweredOff'
 
 

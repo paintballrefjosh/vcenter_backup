@@ -1129,6 +1129,7 @@ class BackupService:
             items, source, vm_ids = await loop.run_in_executor(None, _check)
             tracker = ProgressTracker(total_bytes=sum(i.size for i in items))
             job.total_size_bytes = tracker.total_bytes
+            await db.commit()  # the refresh below would discard it
             await _stop_if_cancelled()
 
             # ── Point of no return ──
