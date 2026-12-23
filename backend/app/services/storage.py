@@ -12,7 +12,7 @@ import tempfile
 from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 from app.models.settings import BackupTarget, TargetType
 from app.schemas.settings import BackupTargetRead
 from app.config import settings
@@ -34,7 +34,11 @@ def encrypt_value(value: str) -> str:
 
 def decrypt_value(encrypted_value: str) -> str:
     f = _get_fernet()
-    return f.decrypt(encrypted_value.encode()).decode()
+    try:
+        return f.decrypt(encrypted_value.encode()).decode()
+    except InvalidToken:
+        raise ValueError("The saved password can't be read, because SECRET_KEY has changed. "
+                         "Enter the password again") from None
 
 
 def _smb_connect(host: str, username: str, password: str):
@@ -334,10 +338,14 @@ class StorageService:
         if not target.path:
             return False, "No path configured for this target"
 
+        try:
+            password = decrypt_value(target.password) if target.password else ""
+        except ValueError as e:
+            return False, str(e)
+
         if target.type == TargetType.smb:
             host = target.host or ""
             username = target.username or ""
-            password = decrypt_value(target.password) if target.password else ""
             loop = asyncio.get_event_loop()
             return await loop.run_in_executor(
                 None, lambda: _validate_smb_sync(host, username, password, target.path)
@@ -346,7 +354,6 @@ class StorageService:
         if target.type == TargetType.ssh:
             host = target.host or ""
             username = target.username or ""
-            password = decrypt_value(target.password) if target.password else ""
             path = target.path
             loop = asyncio.get_event_loop()
             if not target.host_key:
@@ -395,17 +402,21 @@ class StorageService:
         total_bytes = target.total_bytes or 0
         used_bytes = target.used_bytes or 0
 
+        try:
+            password = decrypt_value(target.password) if target.password else ""
+            readable = True
+        except ValueError:
+            password, readable = "", False  # reported when the target is tested
+
         # Get live disk usage for active targets
-        if target.is_active and target.path and target.type != TargetType.s3:
+        if target.is_active and target.path and target.type != TargetType.s3 and readable:
             if target.type == TargetType.smb:
                 host = target.host or ""
                 username = target.username or ""
-                password = decrypt_value(target.password) if target.password else ""
                 total_bytes, used_bytes = _get_smb_disk_usage_sync(host, username, password, target.path)
             elif target.type == TargetType.ssh:
                 host = target.host or ""
                 username = target.username or ""
-                password = decrypt_value(target.password) if target.password else ""
                 total_bytes, used_bytes = _get_ssh_disk_usage_sync(
                     host, username, password, target.path, target.host_key)
             else:
@@ -434,6 +445,8 @@ class StorageService:
             validation_error=target.validation_error,
             host_key_type=target.host_key.split(" ")[0] if target.host_key else None,
             host_key_fingerprint=host_key_fingerprint(target.host_key) if target.host_key else None,
+            app_backup_at=target.app_backup_at,
+            app_backup_error=target.app_backup_error,
             identity_changed=(target.validation_error or "").startswith(IDENTITY_CHANGED),
         )
 

@@ -133,7 +133,7 @@ docker compose down
 
 # 2. Backup the database first
 docker compose up -d db
-docker compose exec db mysqldump -u root -p${DB_ROOT_PASSWORD} ${DB_NAME} > backup_before_upgrade.sql
+docker compose exec -T db sh -c 'mariadb-dump --single-transaction -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' > backup_before_upgrade.sql
 
 # 3. Pull new image and restart
 docker compose pull db
@@ -146,19 +146,27 @@ docker compose up -d --build
 
 ### Backup the database
 
+The application saves its database to every backup target once a day, see [features.md](features.md#copies-of-the-applications-database). To make a copy by hand:
+
 ```bash
-docker compose exec db mysqldump \
-  -u root -p"${DB_ROOT_PASSWORD}" \
-  "${DB_NAME}" > vcenter_backup_db_$(date +%Y%m%d).sql
+docker compose exec -T db sh -c 'mariadb-dump --single-transaction -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"' \
+  | gzip > vcenter_backup_db_$(date +%Y%m%d).sql.gz
 ```
 
 ### Restore the database
 
+This replaces everything in the current database. Get the copy from the `_app-database` folder of a backup target. On a new machine, first set up the project and `.env` as described above.
+
 ```bash
-docker compose exec -T db mysql \
-  -u root -p"${DB_ROOT_PASSWORD}" \
-  "${DB_NAME}" < vcenter_backup_db_20240101.sql
+docker compose up -d --wait db
+docker compose stop backend
+gunzip -c vcenter-backup_20270101T000000Z.sql.gz \
+  | docker compose exec -T db sh -c 'mariadb -u"$MYSQL_USER" -p"$MYSQL_PASSWORD" "$MYSQL_DATABASE"'
+docker compose up -d
 ```
+
+- Use the same `SECRET_KEY` as before. With another one everything works, except that you have to enter the passwords of the vCenter servers and backup targets again.
+- Backups made after the copy are still on the target but not in the list. Job numbers continue 10,000 higher, so new backups don't replace them.
 
 ---
 

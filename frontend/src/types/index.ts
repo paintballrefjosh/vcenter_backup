@@ -182,6 +182,8 @@ export interface BackupTarget {
   host_key_type: string | null;
   host_key_fingerprint: string | null;
   identity_changed: boolean;
+  app_backup_at: string | null;
+  app_backup_error: string | null;
 }
 
 export interface BackupTargetCreate {

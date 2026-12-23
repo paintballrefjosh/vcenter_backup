@@ -7,6 +7,7 @@ from sqlalchemy import select
 from typing import List, Optional
 from app.database import get_db
 from app.services.auth import get_current_admin
+from app.services.app_backup import app_backup
 from app.services.storage import (
     encrypt_value, fetch_host_key, host_key_fingerprint, storage_service,
 )
@@ -329,6 +330,26 @@ async def validate_backup_target(
     target.is_active = ok
     target.validation_error = error
     await db.commit()
+    await db.refresh(target)
+    return storage_service._target_to_read(target)
+
+
+@router.post("/backup-targets/{target_id}/app-backup", response_model=BackupTargetRead)
+async def save_app_database(
+    target_id: int,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Store a copy of the application's own database on this target now."""
+    target = await db.get(BackupTarget, target_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Backup target not found")
+    if not target.is_active:
+        raise HTTPException(status_code=400, detail="The target is not active")
+    await db.commit()  # or MariaDB keeps showing this session the values from before
+    error = await app_backup.save(target_id)
+    if error:
+        raise HTTPException(status_code=502, detail=error)
     await db.refresh(target)
     return storage_service._target_to_read(target)
 
