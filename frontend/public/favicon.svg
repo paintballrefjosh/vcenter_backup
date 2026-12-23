@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- App background (matches gray-900) -->
+  <rect width="32" height="32" rx="6" fill="#111827"/>
+
+  <!-- Database cylinder body -->
+  <rect x="5" y="10" width="22" height="14" fill="#4f46e5"/>
+
+  <!-- Bottom cap — darkest indigo, gives depth -->
+  <ellipse cx="16" cy="24" rx="11" ry="3.5" fill="#3730a3"/>
+
+  <!-- Middle shelf — medium indigo -->
+  <ellipse cx="16" cy="17" rx="11" ry="3.5" fill="#6366f1"/>
+
+  <!-- Top cap — lightest indigo, "lid" highlight -->
+  <ellipse cx="16" cy="10" rx="11" ry="3.5" fill="#a5b4fc"/>
+
+  <!-- Backup/refresh badge (bottom-right) -->
+  <!-- Dark circle cutout so badge floats above cylinder -->
+  <circle cx="25" cy="25" r="6.5" fill="#111827"/>
+
+  <!-- Circular arrow arc (clockwise, ~300 degrees) -->
+  <path d="M25,20 A5,5 0 1,1 20.5,27.3"
+        fill="none" stroke="#34d399" stroke-width="1.8" stroke-linecap="round"/>
+
+  <!-- Arrowhead at arc end pointing down-left -->
+  <polyline points="22.5,25.5 20.5,27.3 22.8,29"
+            fill="none" stroke="#34d399" stroke-width="1.8"
+            stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

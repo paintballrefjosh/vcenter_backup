@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(docker info *)",
+      "Bash(systemctl is-enabled *)",
+      "Bash(docker exec *)",
+      "Bash(curl -s -o /dev/null -w \"HTTP %{http_code}\\\\n\" http://localhost:8040/)",
+      "Bash(command -v docker)",
+      "Bash(getent group *)",
+      "Bash(grep -q \"\\\\b$\\(id -un\\)\\\\b\")",
+      "Bash(sudo -n true)"
+    ]
+  }
+}

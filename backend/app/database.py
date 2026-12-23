@@ -1,0 +1,109 @@
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
+from sqlalchemy.orm import DeclarativeBase
+from app.config import settings
+
+engine = create_async_engine(
+    settings.DATABASE_URL,
+    echo=False,
+    pool_pre_ping=True,
+    pool_recycle=3600,
+)
+
+AsyncSessionLocal = async_sessionmaker(
+    engine,
+    class_=AsyncSession,
+    expire_on_commit=False,
+)
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+async def get_db():
+    async with AsyncSessionLocal() as session:
+        try:
+            yield session
+        finally:
+            await session.close()
+
+
+async def init_db():
+    async with engine.begin() as conn:
+        from app.models import user, vcenter, backup, settings as settings_model  # noqa
+        await conn.run_sync(Base.metadata.create_all)
+        # Add columns introduced after initial schema creation
+        import sqlalchemy
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_targets "
+            "ADD COLUMN IF NOT EXISTS validation_error VARCHAR(1024)"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_groups "
+            "ADD COLUMN IF NOT EXISTS target_id INT REFERENCES backup_targets(id) ON DELETE SET NULL"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS progress_message VARCHAR(512)"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS total_size_bytes BIGINT NOT NULL DEFAULT 0"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS speed_samples TEXT"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('max_concurrent_jobs', '2', "
+            "'Maximum number of backup jobs to run simultaneously')"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS source_job_id INT REFERENCES backup_jobs(id) ON DELETE SET NULL"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_targets MODIFY COLUMN type "
+            "ENUM('local','nfs','smb','s3','ssh') NOT NULL DEFAULT 'local'"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('timezone', 'America/Chicago', 'Display timezone for all dates and times')"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('smtp_host', '', 'SMTP server hostname for email alerts (e.g. smtp.gmail.com)'), "
+            "('smtp_port', '587', 'SMTP port: 587 (STARTTLS), 465 (SSL), or 25'), "
+            "('smtp_from', '', 'From address for alert emails'), "
+            "('smtp_username', '', 'SMTP login username'), "
+            "('smtp_password', '', 'SMTP login password')"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_groups "
+            "ADD COLUMN IF NOT EXISTS auto_retry BOOLEAN NOT NULL DEFAULT FALSE"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS retry_count INT NOT NULL DEFAULT 0"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_groups "
+            "ADD COLUMN IF NOT EXISTS use_cbt BOOLEAN NOT NULL DEFAULT FALSE"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS cbt_change_ids TEXT"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS parent_job_id INT REFERENCES backup_jobs(id) ON DELETE SET NULL"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS restore_vm_name VARCHAR(255)"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS restore_datastore VARCHAR(255)"
+        ))

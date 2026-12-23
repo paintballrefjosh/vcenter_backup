@@ -1,0 +1,89 @@
+from pydantic import BaseModel
+from typing import Optional, List
+from app.models.settings import TargetType, AlertType
+
+
+class GeneralSettingRead(BaseModel):
+    id: int
+    key: str
+    value: Optional[str] = None
+    description: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+class GeneralSettingUpdate(BaseModel):
+    value: str
+
+
+class BackupTargetBase(BaseModel):
+    name: str
+    type: TargetType = TargetType.local
+    path: Optional[str] = None
+    host: Optional[str] = None
+    username: Optional[str] = None
+    is_active: bool = True
+
+
+class BackupTargetCreate(BackupTargetBase):
+    password: Optional[str] = None
+
+
+class BackupTargetUpdate(BaseModel):
+    name: Optional[str] = None
+    type: Optional[TargetType] = None
+    path: Optional[str] = None
+    host: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+class BackupTargetRead(BackupTargetBase):
+    id: int
+    total_bytes: int
+    used_bytes: int
+    utilization_percent: float = 0.0
+    validation_error: Optional[str] = None
+
+    model_config = {"from_attributes": True}
+
+
+class AlertConfigBase(BaseModel):
+    type: AlertType
+    enabled: bool = True
+    email_recipients: Optional[str] = None
+    webhook_url: Optional[str] = None
+    threshold_percent: float = 80.0
+
+
+class AlertConfigUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    email_recipients: Optional[str] = None
+    webhook_url: Optional[str] = None
+    threshold_percent: Optional[float] = None
+
+
+class AlertConfigRead(AlertConfigBase):
+    id: int
+
+    model_config = {"from_attributes": True}
+
+
+class BrowseRequest(BaseModel):
+    type: str  # "local", "nfs", "smb"
+    host: Optional[str] = None
+    username: Optional[str] = None
+    password: Optional[str] = None
+    path: str = ""  # current browsing path
+
+
+class BrowseEntry(BaseModel):
+    name: str
+    path: str  # full path identifier to pass back for next navigation
+
+
+class BrowseResult(BaseModel):
+    current_path: str
+    parent_path: Optional[str] = None
+    entries: List[BrowseEntry]

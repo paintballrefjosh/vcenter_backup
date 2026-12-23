@@ -1,0 +1,18 @@
+[Unit]
+Description=vCenter Backup Manager (docker compose stack)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/home/josh/nas02.scarbrough.xyz/vcenter_backup
+# Bring the stack up in dependency order (honors depends_on: service_healthy),
+# which the Docker daemon's per-container restart policy does NOT do on reboot.
+ExecStart=/usr/bin/docker compose up -d
+ExecStop=/usr/bin/docker compose stop
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

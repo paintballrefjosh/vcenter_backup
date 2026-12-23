@@ -1,0 +1,277 @@
+# Installation & Upgrade Guide
+
+## Prerequisites
+
+- Docker Engine 24.0+ with the Compose plugin (`docker compose` v2)
+- Git
+- A MariaDB-compatible host (handled automatically by Docker Compose)
+- Network access to your vCenter server(s)
+
+Verify you have the right version:
+```bash
+docker compose version
+# Docker Compose version v2.x.x
+```
+
+---
+
+## Fresh Installation
+
+### 1. Clone the repository
+
+```bash
+git clone https://github.com/yourorg/vcenter-backup.git
+cd vcenter-backup
+```
+
+### 2. Configure environment
+
+```bash
+cp .env.sample .env
+```
+
+Edit `.env` with your values. At minimum change:
+
+| Variable | Description | Example |
+|----------|-------------|---------|
+| `DB_ROOT_PASSWORD` | MariaDB root password | `str0ng-root-pw` |
+| `DB_PASSWORD` | Application DB user password | `str0ng-app-pw` |
+| `SECRET_KEY` | JWT signing secret (32+ chars) | `openssl rand -hex 32` |
+
+Generate a strong SECRET_KEY:
+```bash
+openssl rand -hex 32
+```
+
+### 3. Build and start
+
+```bash
+docker compose up -d --build
+```
+
+This will:
+1. Pull the MariaDB 11 image
+2. Build the Python FastAPI backend image
+3. Build the React frontend (multi-stage) and package it into an Nginx image
+4. Start all services, waiting for the database healthcheck to pass before the backend starts
+5. On first boot, the backend creates all database tables and the default admin user
+
+### 4. Verify the stack is running
+
+```bash
+docker compose ps
+```
+
+All three services (`db`, `backend`, `frontend`) should show `Up` or `healthy`.
+
+```bash
+docker compose logs backend --tail=20
+```
+
+You should see:
+```
+Default admin user created (username: admin, password: admin)
+INFO:     Application startup complete.
+```
+
+### 5. Access the application
+
+Open `http://<your-server-ip>` in a browser.
+
+**Default credentials:**
+- Username: `admin`
+- Password: `admin`
+
+> **Security warning:** Change the admin password immediately after first login via the Users page.
+
+---
+
+## Post-Installation Steps
+
+1. **Change default admin password** — Users → admin → Change Password
+2. **Add vCenter servers** — Admin → vCenter Servers → Add Server
+3. **Configure backup targets** — Admin → Backup Targets → Add Target
+4. **Set up alert notifications** — Admin → Alerts & Notifications
+5. **Create backup groups** — Backups → Create Group
+6. **Assign VMs to groups** — Backups → select VMs → assign to group
+
+---
+
+## Upgrading
+
+### Standard upgrade (recommended)
+
+```bash
+# Pull latest code
+git pull origin main
+
+# Rebuild and restart services (zero-downtime for DB)
+docker compose up -d --build --remove-orphans
+```
+
+Docker Compose will:
+- Rebuild changed images
+- Recreate only the containers whose image changed
+- Leave the `db` container untouched if the MariaDB image version hasn't changed
+
+### Verify upgrade
+
+```bash
+docker compose ps
+docker compose logs backend --tail=30
+```
+
+Check for any migration errors. The backend runs `init_db()` on startup which applies any new table definitions via SQLAlchemy's `create_all`.
+
+### Upgrading MariaDB major version
+
+If the `docker-compose.yml` bumps the MariaDB image version (e.g., `mariadb:11` → `mariadb:12`):
+
+```bash
+# 1. Stop services
+docker compose down
+
+# 2. Backup the database first
+docker compose up -d db
+docker compose exec db mysqldump -u root -p${DB_ROOT_PASSWORD} ${DB_NAME} > backup_before_upgrade.sql
+
+# 3. Pull new image and restart
+docker compose pull db
+docker compose up -d --build
+```
+
+---
+
+## Backup & Restore
+
+### Backup the database
+
+```bash
+docker compose exec db mysqldump \
+  -u root -p"${DB_ROOT_PASSWORD}" \
+  "${DB_NAME}" > vcenter_backup_db_$(date +%Y%m%d).sql
+```
+
+### Restore the database
+
+```bash
+docker compose exec -T db mysql \
+  -u root -p"${DB_ROOT_PASSWORD}" \
+  "${DB_NAME}" < vcenter_backup_db_20240101.sql
+```
+
+---
+
+## Development Setup
+
+For local development without Docker:
+
+### Backend
+
+```bash
+cd backend
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+# Point to a local MariaDB instance
+export DATABASE_URL="mysql+aiomysql://vcbackup:changeme@localhost:3306/vcenter_backup"
+export SECRET_KEY="dev-secret-key-change-in-production"
+
+uvicorn app.main:app --reload --port 8000
+```
+
+API docs available at `http://localhost:8000/docs` (Swagger UI).
+
+### Frontend
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Development server at `http://localhost:5173` with HMR.
+
+The Vite dev server proxies `/api/*` and `/ws/*` to `http://localhost:8000` — see `vite.config.ts`.
+
+---
+
+## Configuration Reference
+
+All configuration is via environment variables in `.env`:
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `DB_HOST` | `db` | MariaDB hostname |
+| `DB_PORT` | `3306` | MariaDB port |
+| `DB_NAME` | `vcenter_backup` | Database name |
+| `DB_USER` | `vcbackup` | Database username |
+| `DB_PASSWORD` | `changeme` | Database password |
+| `DB_ROOT_PASSWORD` | `changeme_root` | MariaDB root password |
+| `SECRET_KEY` | *(required)* | JWT signing key |
+| `ALGORITHM` | `HS256` | JWT algorithm |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | JWT token lifetime |
+| `VCENTER_POLL_INTERVAL` | `30` | Seconds between vCenter polls |
+| `WS_HEARTBEAT_INTERVAL` | `15` | Seconds between WebSocket broadcasts |
+| `CORS_ORIGINS` | `http://localhost` | Comma-separated allowed origins |
+
+---
+
+## Troubleshooting
+
+### Backend fails to connect to database
+
+```bash
+docker compose logs backend | grep -i "error\|connect"
+```
+
+- Ensure `db` service is `healthy` (`docker compose ps`)
+- Check `DB_PASSWORD` in `.env` matches `MYSQL_PASSWORD`
+- Wait an additional 10-15s for MariaDB to initialize on first run
+
+### Frontend shows "Cannot connect to API"
+
+- Check the backend is running: `curl http://localhost:8000/health`
+- Verify the Nginx proxy config: `docker compose logs frontend`
+
+### vCenter connection fails
+
+- Confirm the vCenter host is reachable from the backend container:
+  ```bash
+  docker compose exec backend python -c "import socket; socket.connect_ex(('vcenter.example.com', 443))"
+  ```
+- If using self-signed certificates, set `ssl_verify: false` in the vCenter server config
+
+### Reset admin password
+
+```bash
+docker compose exec backend python -c "
+import asyncio
+from app.database import AsyncSessionLocal
+from app.models.user import User
+from app.services.auth import get_password_hash
+from sqlalchemy import update
+
+async def reset():
+    async with AsyncSessionLocal() as db:
+        await db.execute(update(User).where(User.username=='admin').values(hashed_password=get_password_hash('admin')))
+        await db.commit()
+        print('Done')
+
+asyncio.run(reset())
+"
+```
+
+### View all logs
+
+```bash
+docker compose logs -f
+```
+
+### Full reset (WARNING: destroys all data)
+
+```bash
+docker compose down -v
+docker compose up -d --build
+```

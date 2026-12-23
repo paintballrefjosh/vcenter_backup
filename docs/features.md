@@ -1,0 +1,140 @@
+# Feature Documentation
+
+## Dashboard
+
+The dashboard provides a real-time overview of your backup infrastructure, updated via WebSocket every 15 seconds.
+
+### Stat Cards
+Four summary cards at the top of the dashboard:
+- **Total VMs**: Count of VMs currently assigned to backup groups
+- **Active Jobs**: Backup jobs currently in `running` state
+- **Failed Jobs**: Backup jobs in `failed` state
+- **vCenters Online**: Live connected/total ratio for configured vCenter servers
+
+### Backup Jobs Overview
+A table showing the 10 most recent backup jobs with:
+- VM name
+- Backup type (Full / Incremental) with color coding
+- Status badge (Success / Failed / Running / Pending)
+- Size (GB)
+- Time since started (relative)
+
+### vCenter Connections
+Cards per configured vCenter server showing:
+- Server name and hostname
+- Connection status (Connected / Disconnected) with icon
+- Latency in milliseconds (when connected)
+- Last connected timestamp
+
+### Bandwidth Chart
+A Recharts line chart showing upload and download throughput over the last 24 hours. Data is refreshed with each WebSocket update.
+
+### Storage Utilization
+Progress bars per backup target showing:
+- Target name and type badge
+- Used / total storage with color-coded progress bar (green < 75%, yellow < 90%, red >= 90%)
+
+---
+
+## Backups
+
+### VM Browser
+- Searchable, filterable list of all VMs discovered from configured vCenter servers
+- Filter by vCenter source via dropdown
+- Checkbox multi-select with select-all for filtered results
+- VM cards show power state (green = powered on), vCPU count, memory
+
+### Backup Groups
+Create and manage named backup policies:
+
+| Field                  | Description                                      |
+|------------------------|--------------------------------------------------|
+| Name                   | Unique group identifier                          |
+| Retention Days         | How long to keep backup files                    |
+| Max Backups            | Maximum number of backup copies to retain        |
+| Max Size (GB)          | Storage cap for this group                       |
+| Incremental Freq (hrs) | How often to run incremental backups             |
+| Full Backup Enabled    | Toggle to enable/disable full backup schedule    |
+| Full Backup Freq (days)| How often to run full backups                    |
+
+### VM Assignment
+With VMs selected in the VM browser, choose a backup group from the dropdown and click Assign. Each VM can be assigned to one group. Duplicate assignments are skipped.
+
+### Jobs Table
+Shows all backup jobs with:
+- VM name, backup type, status, size, start time
+- Retry button for failed jobs (re-queues the job as pending)
+
+---
+
+## Admin
+
+### General Settings
+A key/value table of application-wide settings. Click the pencil icon to edit any value inline. Settings are stored in the database and applied at runtime.
+
+### Backup Targets
+Configure where backup data is stored. Supported types:
+
+| Type  | Required Fields           |
+|-------|---------------------------|
+| local | Path                      |
+| nfs   | Host, Path                |
+| smb   | Host, Path, Username, Password |
+| s3    | Host/Endpoint, Username (Access Key), Password (Secret Key) |
+
+Each target card shows current utilization with a color-coded progress bar. Passwords are encrypted with Fernet before being stored.
+
+### vCenter Servers
+Configure VMware vCenter connections:
+- Display name, hostname, port (default 443)
+- Username and password (encrypted at rest)
+- SSL verification toggle
+- Active/inactive toggle
+
+### Alerts & Notifications
+Toggle-based configuration for four alert types:
+
+| Alert Type            | Trigger                                    |
+|-----------------------|--------------------------------------------|
+| Backup Complete       | Any backup job finishes successfully       |
+| Backup Failed         | Any backup job fails                       |
+| Storage Warning       | Target utilization exceeds threshold %     |
+| vCenter Disconnected  | A vCenter server connection is lost        |
+
+Each alert supports:
+- Enable/disable toggle
+- Email recipients (comma-separated)
+- Webhook URL (e.g., Slack incoming webhook)
+- Threshold slider (Storage Warning only, 50-99%)
+
+---
+
+## Users
+
+### User Table
+Displays all users with username, email, role badge (Admin/User), active status, and creation date. Highlights the currently logged-in user.
+
+### Create / Edit Users
+Fields:
+- Username (required, unique)
+- Email (optional)
+- Password (required on create, optional on edit)
+- Admin toggle
+- Active toggle
+
+### Password Change
+A dedicated modal for changing any user's password without requiring the current password (admin-only action).
+
+### Protections
+- Admins cannot delete their own account
+- Non-admin users are blocked from all admin/user endpoints with 403 responses
+
+---
+
+## Authentication
+
+- JWT tokens stored in `localStorage`
+- Tokens expire after `ACCESS_TOKEN_EXPIRE_MINUTES` (default 30)
+- Automatic token refresh on 401 responses via axios interceptor
+- If refresh fails, user is redirected to `/login`
+- Login page shows default credential hint for initial setup

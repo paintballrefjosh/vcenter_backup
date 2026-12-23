@@ -1,0 +1,66 @@
+name: vcenter-backup
+
+services:
+  db:
+    image: mariadb:11
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-changeme_root}
+      MYSQL_DATABASE: ${DB_NAME:-vcenter_backup}
+      MYSQL_USER: ${DB_USER:-vcbackup}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-changeme}
+    volumes:
+      - db_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      start_period: 10s
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend_net
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: mysql+aiomysql://${DB_USER:-vcbackup}:${DB_PASSWORD:-changeme}@db:3306/${DB_NAME:-vcenter_backup}
+      SECRET_KEY: ${SECRET_KEY:-change-this-to-a-random-secret-key-at-least-32-chars}
+      ALGORITHM: ${ALGORITHM:-HS256}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
+      VCENTER_POLL_INTERVAL: ${VCENTER_POLL_INTERVAL:-30}
+      WS_HEARTBEAT_INTERVAL: ${WS_HEARTBEAT_INTERVAL:-15}
+    networks:
+      - backend_net
+    volumes:
+      - backup_data:/data/backups
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${FRONTEND_HTTP_PORT:-80}:80"
+      - "${FRONTEND_HTTPS_PORT:-443}:443"
+    # Uncomment to enable HTTPS — mount your SSL certificate and key:
+    # volumes:
+    #   - /path/to/your/cert.pem:/etc/nginx/ssl/cert.pem:ro
+    #   - /path/to/your/key.pem:/etc/nginx/ssl/key.pem:ro
+    networks:
+      - backend_net
+
+volumes:
+  db_data:
+  backup_data:
+
+networks:
+  backend_net:
+    driver: bridge
