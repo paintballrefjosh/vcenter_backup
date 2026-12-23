@@ -1,405 +1,525 @@
-import React, { useState, useEffect } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
-  VMInfo,
-  BackupGroup,
-  BackupGroupCreate,
-  BackupJob,
-  VMBackupAssignment,
-  VCenterServer,
-  BackupTarget,
-  VMHealth,
+  BackupGroup, BackupGroupCreate, BackupTarget, VMBackupAssignment, VMHealth, VMInfo,
 } from '../types';
-import api from '../services/api';
+import api, { apiError } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
+import { formatBytes, formatDistanceToNow } from '../utils/format';
 import BackupGroupForm from '../components/Backups/BackupGroupForm';
-import NewBackupModal from '../components/Backups/NewBackupModal';
+import AddVMsModal, { isSystemVM, vmKey } from '../components/Backups/AddVMsModal';
 import EditAssignmentModal from '../components/Backups/EditAssignmentModal';
 import ConfirmDeleteModal from '../components/UI/ConfirmDeleteModal';
 import Toast from '../components/UI/Toast';
 import {
-  Plus, Pencil, Trash2, Server, Archive,
-  CheckCircle2, XCircle, Clock, Loader2, Play, AlertTriangle,
+  AlertTriangle, Archive, ArrowRightLeft, CheckCircle2, ChevronRight, Clock, Loader2,
+  Pencil, Play, Plus, Search, ShieldOff, Trash2, XCircle,
 } from 'lucide-react';
 
-function LastJobIcon({ status }: { status: string }) {
-  switch (status) {
-    case 'success': return <CheckCircle2 className="w-3.5 h-3.5 text-green-400 shrink-0" />;
-    case 'failed':  return <XCircle className="w-3.5 h-3.5 text-red-400 shrink-0" />;
-    case 'running': return <Loader2 className="w-3.5 h-3.5 text-blue-400 animate-spin shrink-0" />;
-    case 'pending': return <Clock className="w-3.5 h-3.5 text-amber-400 shrink-0" />;
-    default:        return null;
+const POLL_MS = 10_000;
+const COLLAPSED_KEY = 'backups-collapsed';
+const UNPROTECTED = 'unprotected';
+
+type State = 'ok' | 'warning' | 'failed' | 'running' | 'pending';
+
+interface Row {
+  assignment: VMBackupAssignment;
+  health?: VMHealth;
+  state: State;
+  text: string;
+  detail?: string;
+}
+
+function describe(health: VMHealth | undefined, missing: boolean): Pick<Row, 'state' | 'text' | 'detail'> {
+  const job = health?.latest_job;
+  const last = health?.last_backup_time ? `Last good backup ${formatDistanceToNow(health.last_backup_time)}` : 'No good backup yet';
+  if (job?.status === 'running') {
+    const percent = job.total_size_bytes > 0 ? Math.min(100, Math.floor((job.size_bytes / job.total_size_bytes) * 100)) : null;
+    return { state: 'running', text: percent === null ? 'Backing up' : `Backing up, ${percent}%` };
+  }
+  if (job?.status === 'pending') return { state: 'pending', text: 'Waiting to start' };
+  if (missing) return { state: 'failed', text: `Not found in vCenter · ${last}` };
+  if (job?.status === 'failed') return { state: 'failed', text: `Last attempt failed · ${last}`, detail: job.error_message ?? undefined };
+  if (!health) return { state: 'pending', text: '' };
+  if (!health.last_backup_time) return { state: 'warning', text: last };
+  if (health.is_overdue) return { state: 'warning', text: `Overdue · ${last}` };
+  if (job?.error_message) return { state: 'warning', text: `Needs checking · ${last}`, detail: job.error_message };
+  return { state: 'ok', text: last };
+}
+
+function StateIcon({ state }: { state: State }) {
+  const base = 'w-4 h-4 shrink-0';
+  switch (state) {
+    case 'ok':      return <CheckCircle2 className={`${base} text-green-400`} aria-label="OK" />;
+    case 'failed':  return <XCircle className={`${base} text-red-400`} aria-label="Failed" />;
+    case 'running': return <Loader2 className={`${base} text-blue-400 animate-spin`} aria-label="Running" />;
+    case 'pending': return <Clock className={`${base} text-gray-400`} aria-label="Waiting" />;
+    default:        return <AlertTriangle className={`${base} text-amber-400`} aria-label="Warning" />;
+  }
+}
+
+function IconButton({ label, onClick, hover, children }: {
+  label: string; onClick: () => void; hover: string; children: React.ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      title={label}
+      aria-label={label}
+      className={`p-1.5 text-gray-500 ${hover} hover:bg-gray-800 rounded transition-colors`}
+    >
+      {children}
+    </button>
+  );
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const needsAttention = (r: Row) => r.state === 'warning' || r.state === 'failed';
+
+function schedule(group: BackupGroup): string {
+  const every = group.incremental_freq_hours;
+  const parts = [every % 24 === 0 ? (every === 24 ? 'Daily' : `Every ${every / 24} days`) : `Every ${every}h`];
+  if (group.full_backup_enabled) parts.push(`full every ${plural(group.full_freq_days, 'day')}`);
+  parts.push(`keeps ${group.max_backups} for ${plural(group.retention_days, 'day')}`);
+  return parts.join(', ');
+}
+
+function loadCollapsed(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? '[]'));
+  } catch {
+    return new Set();
   }
 }
 
 export default function Backups() {
   const isAdmin = !!useAuth().user?.is_admin;
   const [vms, setVMs] = useState<VMInfo[]>([]);
+  const [loadingVMs, setLoadingVMs] = useState(true);
   const [groups, setGroups] = useState<BackupGroup[]>([]);
-  const [jobs, setJobs] = useState<BackupJob[]>([]);
   const [assignments, setAssignments] = useState<VMBackupAssignment[]>([]);
-  const [vcenterServers, setVCenterServers] = useState<VCenterServer[]>([]);
   const [targets, setTargets] = useState<BackupTarget[]>([]);
-  const [vmHealth, setVmHealth] = useState<VMHealth[]>([]);
+  const [health, setHealth] = useState<VMHealth[]>([]);
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
-  // Modal visibility
-  const [showNewBackup, setShowNewBackup] = useState(false);
-  const [showGroupForm, setShowGroupForm] = useState(false);
-  const [editGroup, setEditGroup] = useState<BackupGroup | null>(null);
-  const [editAssignment, setEditAssignment] = useState<VMBackupAssignment | null>(null);
-  const [deleteAssignment, setDeleteAssignment] = useState<VMBackupAssignment | null>(null);
-  const [deleteGroup, setDeleteGroup] = useState<BackupGroup | null>(null);
+  const [search, setSearch] = useState('');
+  const [onlyProblems, setOnlyProblems] = useState(false);
+  const [collapsed, setCollapsed] = useState<Set<string>>(loadCollapsed);
+
+  // Dialogs
+  const [adding, setAdding] = useState<{ group: BackupGroup | null; vm?: VMInfo } | null>(null);
+  const [groupForm, setGroupForm] = useState<{ group: BackupGroup | null } | null>(null);
+  const [moving, setMoving] = useState<VMBackupAssignment | null>(null);
+  const [removing, setRemoving] = useState<VMBackupAssignment | null>(null);
+  const [deletingGroup, setDeletingGroup] = useState<BackupGroup | null>(null);
   const [deleteLoading, setDeleteLoading] = useState(false);
 
-  useEffect(() => { fetchAll(); }, []);
+  const refreshHealth = useCallback(
+    () => api.get<VMHealth[]>('/dashboard/vm-health').then((r) => setHealth(r.data)).catch(() => {}), []);
 
-  const fetchAll = async () => {
-    try {
-      const [vmsRes, groupsRes, jobsRes, assignRes, vcRes, targetsRes, healthRes] = await Promise.all([
-        api.get<VMInfo[]>('/backups/vms'),
-        api.get<BackupGroup[]>('/backups/groups'),
-        api.get<BackupJob[]>('/backups/jobs'),
-        api.get<VMBackupAssignment[]>('/backups/assignments'),
-        isAdmin ? api.get<VCenterServer[]>('/admin/vcenter-servers') : { data: [] as VCenterServer[] },
-        isAdmin ? api.get<BackupTarget[]>('/admin/backup-targets') : api.get<BackupTarget[]>('/dashboard/storage'),
-        api.get<VMHealth[]>('/dashboard/vm-health'),
-      ]);
-      setVMs(vmsRes.data);
-      setGroups(groupsRes.data);
-      setJobs(jobsRes.data);
-      setAssignments(assignRes.data);
-      setVCenterServers(vcRes.data);
-      setTargets(targetsRes.data);
-      setVmHealth(healthRes.data);
-    } catch {
-      setToast({ message: 'Failed to load backup data', type: 'error' });
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    Promise.all([
+      api.get<BackupGroup[]>('/backups/groups'),
+      api.get<VMBackupAssignment[]>('/backups/assignments'),
+      api.get<BackupTarget[]>(isAdmin ? '/admin/backup-targets' : '/dashboard/storage'),
+      api.get<VMHealth[]>('/dashboard/vm-health'),
+    ])
+      .then(([g, a, t, h]) => {
+        setGroups(g.data);
+        setAssignments(a.data);
+        setTargets(t.data);
+        setHealth(h.data);
+      })
+      .catch(() => setToast({ message: 'Failed to load backup data', type: 'error' }))
+      .finally(() => setLoading(false));
+
+    // Asks vCenter, which can be slow, so the rest of the page doesn't wait for it
+    api.get<VMInfo[]>('/backups/vms')
+      .then((r) => setVMs(r.data))
+      .catch(() => {})
+      .finally(() => setLoadingVMs(false));
+
+    const id = setInterval(() => { if (!document.hidden) refreshHealth(); }, POLL_MS);
+    return () => clearInterval(id);
+  }, [isAdmin, refreshHealth]);
+
+  // ── Tree contents ────────────────────────────────────────────────────────────
+
+  const term = search.trim().toLowerCase();
+  const filtering = !!term || onlyProblems;
+
+  const tree = useMemo(() => {
+    const healthById = new Map(health.map((h) => [h.assignment_id, h]));
+    const known = new Set(vms.map(vmKey));
+    const readable = new Set(vms.map((vm) => vm.vcenter_id)); // vCenters that returned VMs
+    return [...groups]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((group) => ({
+        group,
+        rows: assignments
+          .filter((a) => a.group_id === group.id)
+          .sort((a, b) => a.vm_name.localeCompare(b.vm_name))
+          .map((assignment): Row => {
+            const h = healthById.get(assignment.id);
+            const missing = readable.has(assignment.vcenter_id) && !known.has(vmKey(assignment));
+            return { assignment, health: h, ...describe(h, missing) };
+          }),
+      }));
+  }, [groups, assignments, health, vms]);
+
+  const unprotected = useMemo(() => {
+    const assigned = new Set(assignments.map(vmKey));
+    return vms
+      .filter((vm) => !assigned.has(vmKey(vm)) && !isSystemVM(vm))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [vms, assignments]);
+
+  const visibleRows = (group: BackupGroup, rows: Row[]) => rows.filter((r) =>
+    (!onlyProblems || needsAttention(r)) &&
+    (!term || r.assignment.vm_name.toLowerCase().includes(term) || group.name.toLowerCase().includes(term)));
+  const visibleTree = tree
+    .map((t) => ({ ...t, shown: visibleRows(t.group, t.rows) }))
+    .filter((t) => !filtering || t.shown.length > 0);
+  const visibleUnprotected = unprotected.filter((vm) => vm.name.toLowerCase().includes(term));
+  const problems = tree.reduce((n, t) => n + t.rows.filter(needsAttention).length, 0);
+
+  // Filtering opens every group, so that no match stays hidden
+  const isOpen = (key: string) => filtering || !collapsed.has(key);
+  const saveCollapsed = (next: Set<string>) => {
+    setCollapsed(next);
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...next]));
+  };
+  const toggle = (key: string) => {
+    if (filtering) return;
+    const next = new Set(collapsed);
+    if (!next.delete(key)) next.add(key);
+    saveCollapsed(next);
+  };
+  const keys = [...groups.map((g) => String(g.id)), UNPROTECTED];
+  const allCollapsed = keys.every((k) => collapsed.has(k));
+
+  // ── Actions ──────────────────────────────────────────────────────────────────
+
+  const addVMs = async (selected: VMInfo[], group: BackupGroup) => {
+    const added: VMBackupAssignment[] = [];
+    const failed: string[] = [];
+    for (const vm of selected) {
+      try {
+        const res = await api.post<VMBackupAssignment>('/backups/assignments', {
+          vm_id: vm.vm_id, vm_name: vm.name, vcenter_id: vm.vcenter_id, group_id: group.id,
+        });
+        added.push(res.data);
+      } catch {
+        failed.push(vm.name);
+      }
     }
+    if (added.length) {
+      setAssignments((prev) => [...prev, ...added]);
+      setToast({ message: `${plural(added.length, 'VM')} added to ${group.name}`, type: 'success' });
+      refreshHealth();
+    }
+    return failed;
   };
 
-  const lastJobFor = (assignment: VMBackupAssignment): BackupJob | undefined =>
-    jobs
-      .filter((j) => j.vm_id === assignment.vm_id && j.group_id === assignment.group_id)
-      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0];
-
-  // ── Assignments ──────────────────────────────────────────────────────────────
-
-  const handleNewBackup = async (vm: VMInfo, groupId: number) => {
-    const existing = assignments.find((a) => a.vm_id === vm.vm_id && a.group_id === groupId);
-    if (existing) throw new Error('This VM is already assigned to that backup group');
-    const res = await api.post<VMBackupAssignment>('/backups/assignments', {
-      vm_id: vm.vm_id,
-      vm_name: vm.name,
-      vcenter_id: vm.vcenter_id,
-      group_id: groupId,
-    });
-    setAssignments((prev) => [...prev, res.data]);
-    setShowNewBackup(false);
-    setToast({ message: `${vm.name} added to backup group`, type: 'success' });
-    // Refresh jobs shortly to capture the triggered backup job
-    setTimeout(() => api.get<BackupJob[]>('/backups/jobs').then((r) => setJobs(r.data)), 1500);
-  };
-
-  const handleRunNow = async (assignment: VMBackupAssignment) => {
+  const runNow = async (assignment: VMBackupAssignment) => {
     try {
-      await api.post<BackupJob>(`/backups/assignments/${assignment.id}/run`);
+      await api.post(`/backups/assignments/${assignment.id}/run`);
       setToast({ message: `Backup queued for ${assignment.vm_name}`, type: 'success' });
-      setTimeout(() => api.get<BackupJob[]>('/backups/jobs').then((r) => setJobs(r.data)), 800);
-    } catch {
-      setToast({ message: 'Failed to queue backup', type: 'error' });
+      refreshHealth();
+    } catch (err) {
+      setToast({ message: apiError(err, 'Failed to queue backup'), type: 'error' });
     }
   };
 
-  const handleEditAssignment = async (assignmentId: number, groupId: number) => {
+  const move = async (assignmentId: number, groupId: number) => {
     const res = await api.put<VMBackupAssignment>(`/backups/assignments/${assignmentId}`, { group_id: groupId });
     setAssignments((prev) => prev.map((a) => (a.id === assignmentId ? res.data : a)));
-    setEditAssignment(null);
-    setToast({ message: 'Backup assignment updated', type: 'success' });
+    setMoving(null);
+    setToast({ message: `${res.data.vm_name} moved`, type: 'success' });
+    refreshHealth();
   };
 
-  const handleDeleteAssignment = async () => {
-    if (!deleteAssignment) return;
+  const saveGroup = async (data: BackupGroupCreate) => {
+    const existing = groupForm?.group;
+    try {
+      const res = existing
+        ? await api.put<BackupGroup>(`/backups/groups/${existing.id}`, data)
+        : await api.post<BackupGroup>('/backups/groups', data);
+      setGroups((prev) => (existing ? prev.map((g) => (g.id === existing.id ? res.data : g)) : [...prev, res.data]));
+    } catch (err) {
+      throw new Error(apiError(err, 'Failed to save the group'));
+    }
+    setGroupForm(null);
+    setToast({ message: existing ? 'Group updated' : 'Group created', type: 'success' });
+  };
+
+  const confirmDelete = async (url: string, message: string, done: () => void) => {
     setDeleteLoading(true);
     try {
-      await api.delete(`/backups/assignments/${deleteAssignment.id}`);
-      setAssignments((prev) => prev.filter((a) => a.id !== deleteAssignment.id));
-      setDeleteAssignment(null);
-      setToast({ message: 'VM removed from backups', type: 'success' });
-    } catch {
-      setToast({ message: 'Failed to remove assignment', type: 'error' });
+      await api.delete(url);
+      done();
+      setToast({ message, type: 'success' });
+    } catch (err) {
+      setToast({ message: apiError(err, 'Failed to delete'), type: 'error' });
     } finally {
       setDeleteLoading(false);
     }
   };
 
-  // ── Backup Groups ─────────────────────────────────────────────────────────────
+  // ── Page ─────────────────────────────────────────────────────────────────────
 
-  const handleCreateGroup = async (data: BackupGroupCreate) => {
-    const res = await api.post<BackupGroup>('/backups/groups', data);
-    setGroups((prev) => [...prev, res.data]);
-    setShowGroupForm(false);
-    setToast({ message: 'Backup group created', type: 'success' });
-  };
-
-  const handleUpdateGroup = async (data: BackupGroupCreate) => {
-    if (!editGroup) return;
-    const res = await api.put<BackupGroup>(`/backups/groups/${editGroup.id}`, data);
-    setGroups((prev) => prev.map((g) => (g.id === editGroup.id ? res.data : g)));
-    setEditGroup(null);
-    setToast({ message: 'Backup group updated', type: 'success' });
-  };
-
-  const handleDeleteGroup = async () => {
-    if (!deleteGroup) return;
-    setDeleteLoading(true);
-    try {
-      await api.delete(`/backups/groups/${deleteGroup.id}`);
-      setGroups((prev) => prev.filter((g) => g.id !== deleteGroup.id));
-      setDeleteGroup(null);
-      setToast({ message: 'Backup group deleted', type: 'success' });
-    } catch {
-      setToast({ message: 'Failed to delete group', type: 'error' });
-    } finally {
-      setDeleteLoading(false);
-    }
-  };
+  const chevron = (open: boolean) => (
+    <ChevronRight className={`w-4 h-4 text-gray-500 shrink-0 transition-transform ${open ? 'rotate-90' : ''}`} />
+  );
 
   return (
     <div className="space-y-6">
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
 
-      {/* ── Modals ── */}
-      {showNewBackup && (
-        <NewBackupModal
+      {adding && (
+        <AddVMsModal
+          group={adding.group}
+          preselected={adding.vm}
+          groups={groups}
           vms={vms}
-          vcenterServers={vcenterServers}
-          groups={groups}
-          loadingVMs={loading}
-          onClose={() => setShowNewBackup(false)}
-          onSubmit={handleNewBackup}
+          assignments={assignments}
+          loadingVMs={loadingVMs}
+          onClose={() => setAdding(null)}
+          onSubmit={addVMs}
         />
       )}
-      {(showGroupForm || editGroup) && (
+      {groupForm && (
         <BackupGroupForm
-          group={editGroup}
+          group={groupForm.group}
           targets={targets}
-          onSubmit={editGroup ? handleUpdateGroup : handleCreateGroup}
-          onCancel={() => { setShowGroupForm(false); setEditGroup(null); }}
+          onSubmit={saveGroup}
+          onCancel={() => setGroupForm(null)}
         />
       )}
-      {editAssignment && (
+      {moving && (
         <EditAssignmentModal
-          assignment={editAssignment}
-          groups={groups}
-          onClose={() => setEditAssignment(null)}
-          onSubmit={handleEditAssignment}
+          assignment={moving}
+          groups={groups.filter((g) => !assignments.some((a) => a.group_id === g.id && vmKey(a) === vmKey(moving)))}
+          onClose={() => setMoving(null)}
+          onSubmit={move}
         />
       )}
-      {deleteAssignment && (
+      {removing && (
         <ConfirmDeleteModal
-          title="Remove VM from Backups"
-          message={`Remove "${deleteAssignment.vm_name}" from its backup group? Existing backup data will not be deleted.`}
-          onConfirm={handleDeleteAssignment}
-          onCancel={() => setDeleteAssignment(null)}
+          title="Remove VM from group"
+          message={`Stop backing up "${removing.vm_name}" in this group? Its existing backups are kept.`}
+          onConfirm={() => confirmDelete(`/backups/assignments/${removing.id}`, `${removing.vm_name} removed`, () => {
+            setAssignments((prev) => prev.filter((a) => a.id !== removing.id));
+            setRemoving(null);
+          })}
+          onCancel={() => setRemoving(null)}
           loading={deleteLoading}
           confirmLabel="Remove"
         />
       )}
-      {deleteGroup && (
+      {deletingGroup && (
         <ConfirmDeleteModal
           title="Delete Backup Group"
-          message={`Delete the group "${deleteGroup.name}"? All VM assignments in this group will be removed.`}
-          onConfirm={handleDeleteGroup}
-          onCancel={() => setDeleteGroup(null)}
+          message={`Delete the group "${deletingGroup.name}"? Its ${plural(assignments.filter((a) => a.group_id === deletingGroup.id).length, 'VM')} will no longer be backed up by it.`}
+          onConfirm={() => confirmDelete(`/backups/groups/${deletingGroup.id}`, 'Group deleted', () => {
+            setGroups((prev) => prev.filter((g) => g.id !== deletingGroup.id));
+            setAssignments((prev) => prev.filter((a) => a.group_id !== deletingGroup.id));
+            setDeletingGroup(null);
+          })}
+          onCancel={() => setDeletingGroup(null)}
           loading={deleteLoading}
         />
       )}
 
-      {/* ── Header ── */}
-      <div>
-        <h1 className="text-xl font-bold text-white">Backups</h1>
-        <p className="text-gray-500 text-sm">Manage VMs and backup groups</p>
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h1 className="text-xl font-bold text-white">Backups</h1>
+          <p className="text-gray-500 text-sm">Which VMs are backed up, and how</p>
+        </div>
+        {isAdmin && (
+          <button onClick={() => setGroupForm({ group: null })} className="btn-primary flex items-center gap-2 text-sm">
+            <Plus className="w-4 h-4" /> New Group
+          </button>
+        )}
       </div>
 
-      {/* ── Two-pane layout ── */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6" style={{ minHeight: '420px' }}>
+      <div className="flex flex-wrap items-center gap-3">
+        <div className="relative flex-1 min-w-[14rem] max-w-md">
+          <Search className="w-4 h-4 text-gray-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            className="input pl-9"
+            placeholder="Search VMs and groups"
+            aria-label="Search VMs and groups"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+          />
+        </div>
+        <button
+          onClick={() => setOnlyProblems(!onlyProblems)}
+          aria-pressed={onlyProblems}
+          className={`flex items-center gap-2 px-3 py-2 text-sm rounded-lg border transition-colors ${
+            onlyProblems ? 'border-amber-600 bg-amber-900/30 text-amber-300' : 'border-gray-700 text-gray-300 hover:bg-gray-800'
+          }`}
+        >
+          <AlertTriangle className="w-4 h-4" /> Needs attention ({problems})
+        </button>
+        <button
+          onClick={() => saveCollapsed(new Set(allCollapsed ? [] : keys))}
+          disabled={filtering}
+          className="px-3 py-2 text-sm text-gray-400 hover:text-gray-200 disabled:opacity-40 transition-colors"
+        >
+          {allCollapsed ? 'Expand all' : 'Collapse all'}
+        </button>
+      </div>
 
-        {/* Left: Configured backups (assignments) */}
-        <div className="card flex flex-col">
-          <div className="flex items-center justify-between mb-3">
-            <div className="flex items-center gap-2">
-              <h3 className="text-base font-semibold text-white">Configured Backups</h3>
-              <span className="text-xs text-gray-500">
-                {assignments.length} VM{assignments.length !== 1 ? 's' : ''}
-              </span>
-            </div>
-            {isAdmin && (<button onClick={() => setShowNewBackup(true)} className="btn-primary flex items-center gap-2 text-sm">
-              <Plus className="w-4 h-4" /> New Backup
-            </button>)}
-          </div>
-
-          {loading ? (
-            <div className="flex-1 space-y-2">
-              {[...Array(4)].map((_, i) => <div key={i} className="skeleton h-14 rounded-lg" />)}
-            </div>
-          ) : assignments.length === 0 ? (
-            <div className="flex-1 flex flex-col items-center justify-center text-center py-12">
-              <Server className="w-10 h-10 text-gray-700 mb-3" />
-              <p className="text-gray-500 text-sm">No VMs configured for backup.</p>
-              {isAdmin && (<button
-                onClick={() => setShowNewBackup(true)}
-                className="mt-3 text-sm text-primary-400 hover:text-primary-300 transition-colors"
-              >
-                + Add your first VM
-              </button>)}
-            </div>
-          ) : (
-            <div className="flex-1 overflow-y-auto space-y-2">
-              {assignments.map((assignment) => {
-                const group = groups.find((g) => g.id === assignment.group_id);
-                const vc = vcenterServers.find((v) => v.id === assignment.vcenter_id);
-                const lastJob = lastJobFor(assignment);
-                const health = vmHealth.find((h) => h.vm_id === assignment.vm_id);
-                return (
-                  <div
-                    key={assignment.id}
-                    className={`flex items-center justify-between p-3 rounded-lg border transition-colors ${
-                      health?.is_overdue
-                        ? 'border-amber-800/60 hover:border-amber-700'
-                        : 'border-gray-800 hover:border-gray-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      {health?.is_overdue
-                        ? <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        : lastJob && <LastJobIcon status={lastJob.status} />
-                      }
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-white truncate">{assignment.vm_name}</div>
-                        <div className="text-xs text-gray-500 truncate mt-0.5">
-                          {vc?.name ?? vms.find((v) => v.vm_id === assignment.vm_id)?.vcenter_name ?? 'Unknown vCenter'}
-                          {group && (
-                            <>
-                              <span className="mx-1 text-gray-700">·</span>
-                              <span>{group.name}</span>
-                            </>
-                          )}
-                          {health && (
-                            <>
-                              <span className="mx-1 text-gray-700">·</span>
-                              <span className={health.is_overdue ? 'text-amber-500' : 'text-gray-500'}>
-                                {health.last_backup_time
-                                  ? `${Math.round(health.hours_since!)}h ago`
-                                  : 'never backed up'}
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex gap-1 shrink-0 ml-2">
-                      <button
-                        onClick={() => handleRunNow(assignment)}
-                        className="p-1.5 text-gray-500 hover:text-green-400 hover:bg-gray-800 rounded transition-colors"
-                        title="Run backup now"
-                      >
-                        <Play className="w-3.5 h-3.5" />
-                      </button>
-                      {isAdmin && (<button
-                        onClick={() => setEditAssignment(assignment)}
-                        className="p-1.5 text-gray-500 hover:text-gray-200 hover:bg-gray-800 rounded transition-colors"
-                        title="Edit"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>)}
-                      {isAdmin && (<button
-                        onClick={() => setDeleteAssignment(assignment)}
-                        className="p-1.5 text-gray-500 hover:text-red-400 hover:bg-gray-800 rounded transition-colors"
-                        title="Remove"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>)}
-                    </div>
-                  </div>
-                );
-              })}
+      {loading ? (
+        <div className="space-y-3">{[...Array(3)].map((_, i) => <div key={i} className="skeleton h-16 rounded-xl" />)}</div>
+      ) : (
+        <div className="space-y-3">
+          {groups.length === 0 && (
+            <div className="card text-center py-12">
+              <Archive className="w-10 h-10 text-gray-700 mx-auto mb-3" />
+              <p className="text-gray-500 text-sm">No backup groups yet. A group sets the schedule and destination for its VMs.</p>
             </div>
           )}
-        </div>
 
-        {/* Right: Backup Groups */}
-        <div className="card flex flex-col">
-          <div className="flex items-center justify-between mb-3">
-            <h3 className="text-base font-semibold text-white">Backup Groups</h3>
-            {isAdmin && (<button
-              onClick={() => setShowGroupForm(true)}
-              className="btn-primary flex items-center gap-2 text-sm"
-            >
-              <Plus className="w-4 h-4" /> New Group
-            </button>)}
-          </div>
-
-          <div className="flex-1 overflow-y-auto space-y-2">
-            {loading ? (
-              [...Array(3)].map((_, i) => <div key={i} className="skeleton h-14 rounded-lg" />)
-            ) : groups.length === 0 ? (
-              <div className="flex-1 flex flex-col items-center justify-center text-center py-12">
-                <Archive className="w-10 h-10 text-gray-700 mb-3" />
-                <p className="text-gray-500 text-sm">No backup groups yet.</p>
-                {isAdmin && (<button
-                  onClick={() => setShowGroupForm(true)}
-                  className="mt-3 text-sm text-primary-400 hover:text-primary-300 transition-colors"
-                >
-                  + Create your first group
-                </button>)}
-              </div>
-            ) : (
-              groups.map((group) => {
-                const assignedCount = assignments.filter((a) => a.group_id === group.id).length;
-                const groupTarget = targets.find((t) => t.id === group.target_id);
-                return (
-                  <div
-                    key={group.id}
-                    className="flex items-center justify-between p-3 rounded-lg border border-gray-800 hover:border-gray-700 transition-colors"
+          {visibleTree.map(({ group, rows, shown }) => {
+            const open = isOpen(String(group.id));
+            const bad = rows.filter(needsAttention).length;
+            const running = rows.filter((r) => r.state === 'running').length;
+            const target = targets.find((t) => t.id === group.target_id);
+            return (
+              <section key={group.id} className="card !p-0">
+                <div className="flex items-center gap-2 px-4 py-3">
+                  <button
+                    onClick={() => toggle(String(group.id))}
+                    aria-expanded={open}
+                    className="flex items-center gap-3 min-w-0 flex-1 text-left"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <Archive className="w-4 h-4 text-primary-400 shrink-0" />
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-white truncate">{group.name}</div>
-                        <div className="text-xs text-gray-500">
-                          {assignedCount} VM{assignedCount !== 1 ? 's' : ''} · {group.retention_days}d retention · {group.max_size_gb}GB max
-                          {groupTarget
-                            ? <span> · <span className="text-primary-500">{groupTarget.name}</span></span>
-                            : <span className="text-amber-600"> · no destination</span>
-                          }
-                        </div>
+                    {chevron(open)}
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="text-sm font-semibold text-white truncate">{group.name}</span>
+                        <span className="text-xs text-gray-400">{plural(rows.length, 'VM')}</span>
+                        {running > 0 && <span className="text-xs text-blue-400">{running} running</span>}
+                        {bad > 0 && <span className="text-xs text-amber-400">{bad} need{bad === 1 ? 's' : ''} attention</span>}
+                      </div>
+                      <div className="text-xs text-gray-500 mt-0.5 truncate">
+                        {schedule(group)}
+                        {target ? `, to ${target.name}` : <span className="text-amber-500">, no destination set</span>}
                       </div>
                     </div>
-                    <div className="flex gap-1 shrink-0">
-                      {isAdmin && (<button
-                        onClick={() => setEditGroup(group)}
-                        className="p-1.5 text-gray-500 hover:text-gray-200 hover:bg-gray-800 rounded transition-colors"
-                        title="Edit"
+                  </button>
+                  {isAdmin && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        onClick={() => setAdding({ group })}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-gray-300 bg-gray-800 hover:bg-gray-700 rounded-lg transition-colors"
                       >
+                        <Plus className="w-3.5 h-3.5" /> Add VMs
+                      </button>
+                      <IconButton label={`Edit group ${group.name}`} onClick={() => setGroupForm({ group })} hover="hover:text-gray-200">
                         <Pencil className="w-3.5 h-3.5" />
-                      </button>)}
-                      {isAdmin && (<button
-                        onClick={() => setDeleteGroup(group)}
-                        className="p-1.5 text-gray-500 hover:text-red-400 hover:bg-gray-800 rounded transition-colors"
-                        title="Delete"
-                      >
+                      </IconButton>
+                      <IconButton label={`Delete group ${group.name}`} onClick={() => setDeletingGroup(group)} hover="hover:text-red-400">
                         <Trash2 className="w-3.5 h-3.5" />
-                      </button>)}
+                      </IconButton>
                     </div>
-                  </div>
-                );
-              })
-            )}
-          </div>
+                  )}
+                </div>
+
+                {open && (
+                  <ul className="border-t border-gray-800 pl-6 pr-4 py-1">
+                    {shown.length === 0 && <li className="py-3 pl-4 text-sm text-gray-500">No VMs in this group yet.</li>}
+                    {shown.map(({ assignment, health: h, state, text, detail }) => (
+                      <li key={assignment.id} className="flex items-center gap-3 py-2 pl-4 border-l border-gray-800">
+                        <StateIcon state={state} />
+                        <div className="min-w-0 flex-1">
+                          <Link
+                            to={`/job-log?vm=${encodeURIComponent(assignment.vm_name)}`}
+                            title="Show backups and restore"
+                            className="text-sm text-gray-100 hover:text-primary-300 hover:underline break-words"
+                          >
+                            {assignment.vm_name}
+                          </Link>
+                          {detail && <div className="text-xs text-gray-500 truncate" title={detail}>{detail}</div>}
+                        </div>
+                        <div className={`text-xs text-right shrink-0 ${
+                          state === 'failed' ? 'text-red-400' : state === 'warning' ? 'text-amber-400'
+                            : state === 'running' ? 'text-blue-400' : 'text-gray-400'}`}
+                        >
+                          {text}
+                          {state === 'ok' && !!h?.last_backup_bytes && (
+                            <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)}</span>
+                          )}
+                        </div>
+                        <div className="flex gap-1 shrink-0">
+                          {state !== 'running' && h?.latest_job?.status !== 'pending' && (
+                            <IconButton label={`Back up ${assignment.vm_name} now`} onClick={() => runNow(assignment)} hover="hover:text-green-400">
+                              <Play className="w-3.5 h-3.5" />
+                            </IconButton>
+                          )}
+                          {isAdmin && groups.length > 1 && (
+                            <IconButton label={`Move ${assignment.vm_name} to another group`} onClick={() => setMoving(assignment)} hover="hover:text-gray-200">
+                              <ArrowRightLeft className="w-3.5 h-3.5" />
+                            </IconButton>
+                          )}
+                          {isAdmin && (
+                            <IconButton label={`Remove ${assignment.vm_name} from group`} onClick={() => setRemoving(assignment)} hover="hover:text-red-400">
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </IconButton>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            );
+          })}
+
+          {!onlyProblems && visibleUnprotected.length > 0 && (
+            <section className="card !p-0 border-dashed">
+              <button
+                onClick={() => toggle(UNPROTECTED)}
+                aria-expanded={isOpen(UNPROTECTED)}
+                className="flex items-center gap-3 w-full px-4 py-3 text-left"
+              >
+                {chevron(isOpen(UNPROTECTED))}
+                <ShieldOff className="w-4 h-4 text-gray-400 shrink-0" />
+                <span className="text-sm font-semibold text-white">Not backed up</span>
+                <span className="text-xs text-gray-400">{plural(unprotected.length, 'VM')} in no group</span>
+              </button>
+              {isOpen(UNPROTECTED) && (
+                <ul className="border-t border-gray-800 pl-6 pr-4 py-1">
+                  {visibleUnprotected.map((vm) => (
+                    <li key={vmKey(vm)} className="flex items-center gap-3 py-2 pl-4 border-l border-gray-800">
+                      <span className="text-sm text-gray-300 flex-1 min-w-0 break-words">{vm.name}</span>
+                      {vm.power_state !== 'poweredOn' && <span className="text-xs text-gray-500">powered off</span>}
+                      {isAdmin && groups.length > 0 && (
+                        <button
+                          onClick={() => setAdding({ group: null, vm })}
+                          aria-label={`Add ${vm.name} to a group`}
+                          className="text-xs text-primary-400 hover:text-primary-300 transition-colors"
+                        >
+                          Add to group
+                        </button>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </section>
+          )}
+
+          {filtering && visibleTree.length === 0 && (onlyProblems || visibleUnprotected.length === 0) && (
+            <p className="text-sm text-gray-500 text-center py-8">
+              {onlyProblems && !term ? 'Nothing needs attention.' : 'Nothing matches.'}
+            </p>
+          )}
         </div>
-      </div>
+      )}
     </div>
   );
 }

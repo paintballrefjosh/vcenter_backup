@@ -215,6 +215,7 @@ export interface DashboardUpdate {
 }
 
 export interface VMHealth {
+  assignment_id: number;
   vm_id: string;
   vm_name: string;
   group_name: string;
@@ -222,6 +223,15 @@ export interface VMHealth {
   hours_since: number | null;
   expected_freq_hours: number;
   is_overdue: boolean;
+  last_backup_bytes: number | null;
+  latest_job: {
+    id: number;
+    status: JobStatus;
+    type: JobType;
+    size_bytes: number;
+    total_size_bytes: number;
+    error_message: string | null;
+  } | null;
 }
 
 export interface BandwidthPoint {

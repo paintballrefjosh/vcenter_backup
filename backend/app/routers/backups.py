@@ -101,12 +101,25 @@ async def list_assignments(
     return result.scalars().all()
 
 
+async def _reject_duplicate(db: AsyncSession, vm_id: str, vcenter_id: int, group_id: int) -> None:
+    existing = await db.execute(
+        select(VMBackupAssignment.id).where(
+            VMBackupAssignment.vm_id == vm_id,
+            VMBackupAssignment.vcenter_id == vcenter_id,
+            VMBackupAssignment.group_id == group_id,
+        ).limit(1)
+    )
+    if existing.scalar_one_or_none() is not None:
+        raise HTTPException(status_code=409, detail="This VM is already in that backup group")
+
+
 @router.post("/assignments", response_model=VMBackupAssignmentRead, status_code=status.HTTP_201_CREATED)
 async def create_assignment(
     data: VMBackupAssignmentCreate,
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    await _reject_duplicate(db, data.vm_id, data.vcenter_id, data.group_id)
     assignment = VMBackupAssignment(**data.model_dump())
     db.add(assignment)
     await db.commit()
@@ -149,6 +162,8 @@ async def update_assignment(
     assignment = result.scalar_one_or_none()
     if not assignment:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    if data.group_id != assignment.group_id:
+        await _reject_duplicate(db, assignment.vm_id, assignment.vcenter_id, data.group_id)
     assignment.group_id = data.group_id
     await db.commit()
     await db.refresh(assignment)

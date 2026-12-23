@@ -85,11 +85,23 @@ async def vm_health(
                 BackupJob.vm_id == assignment.vm_id,
                 BackupJob.status == JobStatus.success,
                 BackupJob.type != JobType.restore,
+                # Backups from before verification existed may hold no data
+                BackupJob.verified == True,  # noqa: E712
             )
             .order_by(BackupJob.end_time.desc())
             .limit(1)
         )
         last_job = j_result.scalar_one_or_none()
+        latest = (await db.execute(
+            select(BackupJob)
+            .where(
+                BackupJob.vm_id == assignment.vm_id,
+                BackupJob.group_id == assignment.group_id,
+                BackupJob.type != JobType.restore,
+            )
+            .order_by(BackupJob.id.desc())
+            .limit(1)
+        )).scalar_one_or_none()
 
         last_backup_time = None
         hours_since = None
@@ -105,6 +117,7 @@ async def vm_health(
             is_overdue = True
 
         health.append({
+            "assignment_id": assignment.id,
             "vm_id": assignment.vm_id,
             "vm_name": assignment.vm_name,
             "group_name": group_name,
@@ -112,6 +125,15 @@ async def vm_health(
             "hours_since": round(hours_since, 1) if hours_since is not None else None,
             "expected_freq_hours": freq_hours,
             "is_overdue": is_overdue,
+            "last_backup_bytes": last_job.size_bytes if last_job else None,
+            "latest_job": {
+                "id": latest.id,
+                "status": latest.status,
+                "type": latest.type,
+                "size_bytes": latest.size_bytes or 0,
+                "total_size_bytes": latest.total_size_bytes or 0,
+                "error_message": latest.error_message,
+            } if latest else None,
         })
 
     return health

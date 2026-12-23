@@ -100,4 +100,10 @@ api.interceptors.response.use(
   }
 );
 
+/** The reason the server gave for an error, or the fallback. */
+export function apiError(err: unknown, fallback: string): string {
+  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail;
+  return typeof detail === 'string' ? detail : fallback;
+}
+
 export default api;

@@ -38,11 +38,12 @@ Progress bars per backup target showing:
 
 ## Backups
 
-### VM Browser
-- Searchable, filterable list of all VMs discovered from configured vCenter servers
-- Filter by vCenter source via dropdown
-- Checkbox multi-select with select-all for filtered results
-- VM cards show power state (green = powered on), vCPU count, memory
+### Backup Tree
+- VMs are listed under their backup group. Groups can be collapsed, which is remembered in the browser
+- Each VM shows its last good backup, and whether it is running, failed, overdue, needs checking or no longer in vCenter. Only verified backups count as good
+- Search by VM or group name, or show only what needs attention
+- "Not backed up" lists the VMs that are in no group
+- A VM's name links to its backups in the Job Log, where it can be restored
 
 ### Backup Groups
 Create and manage named backup policies:
@@ -58,7 +59,7 @@ Create and manage named backup policies:
 | Full Backup Freq (days)| How often to run full backups                    |
 
 ### VM Assignment
-With VMs selected in the VM browser, choose a backup group from the dropdown and click Assign. Each VM can be assigned to one group. Duplicate assignments are skipped.
+"Add VMs" on a group adds one or more VMs and queues their first full backup. VMs already in the group are not offered; VMs in another group are marked.
 
 ### Jobs Table
 Shows all backup jobs with:
