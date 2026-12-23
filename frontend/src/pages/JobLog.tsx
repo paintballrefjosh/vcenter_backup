@@ -97,12 +97,19 @@ interface WsBackupPayload {
   overview?: { recent_jobs?: BackupJob[] };
 }
 
+/**
+ * Put the newest jobs, as the server just sent them, into the list. Older jobs
+ * that were loaded stay; a newer one the server didn't send has been deleted.
+ */
+function applyUpdate(prev: BackupJob[], newest: BackupJob[], matches: (j: BackupJob) => boolean): BackupJob[] {
+  const oldest = Math.min(...newest.map((j) => j.id));
+  return mergeJobs(prev.filter((j) => j.id < oldest), newest.filter(matches));
+}
+
 function mergeJobs(prev: BackupJob[], incoming: BackupJob[]): BackupJob[] {
   const map = new Map(prev.map((j) => [j.id, j]));
   for (const j of incoming) map.set(j.id, j);
-  return Array.from(map.values()).sort(
-    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-  );
+  return Array.from(map.values()).sort((a, b) => b.id - a.id);
 }
 
 export default function JobLog() {
@@ -146,7 +153,7 @@ export default function JobLog() {
       const params = new URLSearchParams({ limit: String(PAGE_SIZE), offset: String(jobs.length) });
       if (vmSearch.trim()) params.set('vm_name', vmSearch.trim());
       const res = await api.get<BackupJob[]>(`/backups/jobs?${params}`);
-      setJobs((prev) => [...prev, ...res.data]);
+      setJobs((prev) => mergeJobs(prev, res.data));
       setHasMore(res.data.length === PAGE_SIZE);
     } finally {
       setLoadingMore(false);
@@ -166,14 +173,8 @@ export default function JobLog() {
       : (wsData.overview?.recent_jobs ?? []);
     if (!incoming.length) return;
 
-    if (vmSearch.trim()) {
-      // VM filter is active — only merge jobs that match; never replace the full history
-      setJobs((prev) => mergeJobs(prev, incoming.filter(
-        (j) => j.vm_name.toLowerCase().includes(vmSearch.trim().toLowerCase())
-      )));
-    } else {
-      setJobs(incoming);
-    }
+    const term = vmSearch.trim().toLowerCase();
+    setJobs((prev) => applyUpdate(prev, incoming, (j) => j.vm_name.toLowerCase().includes(term)));
   }, [wsData]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Tick every second for running job durations
