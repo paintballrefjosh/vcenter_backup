@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useWebSocket } from '../hooks/useWebSocket';
 import { DashboardUpdate, BackupOverview, VCenterStatus, BackupTarget, VMHealth } from '../types';
@@ -104,33 +104,46 @@ export default function Dashboard() {
   const [vmHealth, setVmHealth] = useState<VMHealth[]>([]);
   const [initialLoading, setInitialLoading] = useState(true);
 
-  // Initial REST fetch
-  useEffect(() => {
-    const fetchAll = async () => {
-      try {
-        const [overviewRes, connectionsRes, targetsRes, healthRes] = await Promise.all([
-          api.get<BackupOverview>('/dashboard/overview'),
-          api.get<VCenterStatus[]>('/dashboard/vcenter-connections'),
-          api.get<BackupTarget[]>('/dashboard/storage'),
-          api.get<VMHealth[]>('/dashboard/vm-health'),
-        ]);
-        setOverview(overviewRes.data);
-        setConnections(connectionsRes.data);
-        setTargets(targetsRes.data);
-        setVmHealth(healthRes.data);
-      } catch (e) {
-        console.error('Dashboard fetch error:', e);
-      } finally {
-        setInitialLoading(false);
-      }
-    };
-    fetchAll();
-    // Refresh VM health every 5 minutes
-    const interval = setInterval(() => {
-      api.get<VMHealth[]>('/dashboard/vm-health').then((r) => setVmHealth(r.data)).catch(() => {});
-    }, 300_000);
-    return () => clearInterval(interval);
+  const fetchAll = useCallback(async () => {
+    try {
+      const [overviewRes, connectionsRes, targetsRes, healthRes] = await Promise.all([
+        api.get<BackupOverview>('/dashboard/overview'),
+        api.get<VCenterStatus[]>('/dashboard/vcenter-connections'),
+        api.get<BackupTarget[]>('/dashboard/storage'),
+        api.get<VMHealth[]>('/dashboard/vm-health'),
+      ]);
+      setOverview(overviewRes.data);
+      setConnections(connectionsRes.data);
+      setTargets(targetsRes.data);
+      setVmHealth(healthRes.data);
+    } catch (e) {
+      console.error('Dashboard fetch error:', e);
+    } finally {
+      setInitialLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    fetchAll();
+  }, [fetchAll]);
+
+  // Without the live connection, ask instead
+  useEffect(() => {
+    if (status === 'connected') return;
+    const interval = setInterval(() => { if (!document.hidden) fetchAll(); }, 15_000);
+    return () => clearInterval(interval);
+  }, [status === 'connected', fetchAll]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // VM health isn't part of the live updates: load it again when a job starts or
+  // ends, and now and then because backups become overdue as time passes
+  const jobCounts = overview && [overview.active_jobs, overview.pending_jobs, overview.success_jobs, overview.failed_jobs].join();
+  useEffect(() => {
+    if (!jobCounts) return;
+    const refresh = () => api.get<VMHealth[]>('/dashboard/vm-health').then((r) => setVmHealth(r.data)).catch(() => {});
+    refresh();
+    const interval = setInterval(refresh, 300_000);
+    return () => clearInterval(interval);
+  }, [jobCounts]);
 
   // WebSocket updates
   useEffect(() => {

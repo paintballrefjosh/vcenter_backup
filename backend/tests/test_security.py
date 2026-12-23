@@ -153,3 +153,12 @@ async def test_live_feeds_need_a_valid_token(c, monkeypatch):
         (await db.get(User, 2)).is_active = False
         await db.commit()
     assert not await m.still_allowed(ws, 'x', token) and ws.closed == 4401
+
+
+@pytest.mark.parametrize('value, expected', [('0', 30), ('-5', 30), ('5', 5)])
+def test_tokens_never_expire_at_once(monkeypatch, value, expected):
+    from app.config import Settings
+    monkeypatch.setenv('ACCESS_TOKEN_EXPIRE_MINUTES', value)
+    monkeypatch.setenv('REFRESH_TOKEN_EXPIRE_DAYS', value)
+    s = Settings()
+    assert s.ACCESS_TOKEN_EXPIRE_MINUTES == s.REFRESH_TOKEN_EXPIRE_DAYS == expected

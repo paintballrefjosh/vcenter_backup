@@ -1,3 +1,4 @@
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -19,6 +20,13 @@ class Settings(BaseSettings):
     FAILED_JOB_RETENTION_DAYS: int = 7
     # ...and never keep more than this many failed jobs per VM+group.
     MAX_FAILED_JOBS_PER_VM: int = 50
+
+    @field_validator("ACCESS_TOKEN_EXPIRE_MINUTES", "REFRESH_TOKEN_EXPIRE_DAYS")
+    @classmethod
+    def _lifetime(cls, value: int) -> int:
+        # 0 looks like "never", but would make every token expire at once, which
+        # among other things stops live updates. Both have a default of 30.
+        return value if value > 0 else 30
 
     class Config:
         env_file = ".env"
