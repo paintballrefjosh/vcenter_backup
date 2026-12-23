@@ -37,6 +37,7 @@ class BackupTarget(Base):
     host = Column(String(255), nullable=True)
     username = Column(String(128), nullable=True)
     password = Column(String(512), nullable=True)  # encrypted
+    host_key = Column(Text, nullable=True)  # SSH: the server's public key, "type base64"
     is_active = Column(Boolean, default=False, nullable=False)
     total_bytes = Column(BigInteger, default=0, nullable=False)
     used_bytes = Column(BigInteger, default=0, nullable=False)

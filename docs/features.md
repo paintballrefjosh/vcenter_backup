@@ -132,6 +132,13 @@ Configure where backup data is stored. Supported types:
 
 Each target card shows current utilization with a color-coded progress bar. Passwords are encrypted with Fernet before being stored.
 
+#### Identity of SSH servers
+The first time the application connects to an SSH target it remembers the server's host key. From then on the password and backups are only sent to a server with that key.
+
+If the key changes, the target is disabled and reported. "Review new identity" on the target shows the old and new fingerprints. Approve the new one only if you replaced or reinstalled the server. Changing a target's host makes the application learn the new server's key.
+
+SMB, NFS and local targets have no such check.
+
 ### vCenter Servers
 Configure VMware vCenter connections:
 - Display name, hostname, port (default 443)

@@ -179,6 +179,9 @@ export interface BackupTarget {
   used_bytes: number;
   utilization_percent: number;
   validation_error: string | null;
+  host_key_type: string | null;
+  host_key_fingerprint: string | null;
+  identity_changed: boolean;
 }
 
 export interface BackupTargetCreate {

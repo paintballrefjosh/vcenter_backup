@@ -227,7 +227,12 @@ class _SFTP(paramiko.SFTPServerInterface):
 
 
 class _Auth(paramiko.ServerInterface):
-    def check_auth_password(self, u, p): return paramiko.AUTH_SUCCESSFUL
+    def __init__(self, passwords): self.passwords = passwords
+
+    def check_auth_password(self, u, p):
+        self.passwords.append(p)
+        return paramiko.AUTH_SUCCESSFUL
+
     def get_allowed_auths(self, u): return 'password'
     def check_channel_request(self, kind, chanid): return paramiko.OPEN_SUCCEEDED
 
@@ -245,7 +250,9 @@ _HOST_KEY = paramiko.RSAKey.generate(2048)   # slow, so shared by all tests
 
 
 class SSHServer:
-    def __init__(self):
+    def __init__(self, key=None):
+        self.key = key or _HOST_KEY
+        self.passwords = []
         self.sock = socket.create_server(('127.0.0.1', 0))
         self.port = self.sock.getsockname()[1]
         self.transports = []
@@ -258,12 +265,15 @@ class SSHServer:
             except OSError:
                 return
             t = paramiko.Transport(conn)
-            t.add_server_key(_HOST_KEY)
+            t.add_server_key(self.key)
             t.set_subsystem_handler('sftp', paramiko.SFTPServer, _SFTP)
             self.transports.append(t)
-            t.start_server(server=_Auth())
+            try:
+                t.start_server(server=_Auth(self.passwords))
+            except (paramiko.SSHException, EOFError, OSError):
+                pass  # the client hung up, for example over the host key
 
-    def connect(self, host, username, password):
+    def connect(self, host, username, password, host_key=None):
         c = paramiko.SSHClient()
         c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         c.connect('127.0.0.1', port=self.port, username='u', password='p',

@@ -560,11 +560,11 @@ class _SFTPReader:
 
 
 class SSHDestination(_PiecesMixin):
-    def __init__(self, host: str, username: str, password: str,
+    def __init__(self, host: str, username: str, password: str, host_key: Optional[str],
                  job_dir: str, prev_dir: Optional[str] = None):
         self.job_dir = job_dir.rstrip('/')
         self.prev_dir = prev_dir.rstrip('/') if prev_dir else None
-        self.client = _ssh_connect(host, username, password)
+        self.client = _ssh_connect(host, username, password, host_key)
         self.client.get_transport().set_keepalive(30)
         self.sftp = self.client.open_sftp()
 

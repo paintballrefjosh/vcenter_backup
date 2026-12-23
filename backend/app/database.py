@@ -175,3 +175,7 @@ async def init_db():
             "('backup_check_days', '7', "
             "'Check stored backups for damage every this many days (0 = never)')"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_targets "
+            "ADD COLUMN IF NOT EXISTS host_key TEXT"
+        ))
