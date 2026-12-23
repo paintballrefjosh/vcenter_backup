@@ -1,0 +1,229 @@
+"""A fake vCenter (VM objects + datastore HTTP) and a real in-process SFTP server."""
+import http.server
+import os
+import socket
+import subprocess
+import threading
+import urllib.parse
+from types import SimpleNamespace as NS
+
+import paramiko
+
+MB = 1024 * 1024
+
+
+class Datastore:
+    """Serves files over HTTP the way vCenter's /folder endpoint does."""
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.truncate: set[str] = set()   # names whose download is cut short
+        self.on_get = None                # callback(name) before a GET is answered
+        self.gets: list[str] = []
+        store = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _reply(self, body):
+                u = urllib.parse.urlparse(self.path)
+                q = urllib.parse.parse_qs(u.query)
+                name = f"[{q['dsName'][0]}] {urllib.parse.unquote(u.path)[len('/folder/'):]}"
+                if body:
+                    store.gets.append(name)
+                    if store.on_get:
+                        store.on_get(name)
+                data = store.files.get(name)
+                if data is None:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(data[:len(data) // 2] if name in store.truncate else data)
+
+            def do_GET(self): self._reply(True)
+            def do_HEAD(self): self._reply(False)
+            def log_message(self, *a): pass
+
+        self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def task(error=None):
+    state = 'error' if error else 'success'
+    return NS(info=NS(state=state, error=NS(msg=error) if error else None))
+
+
+class Snapshot:
+    def __init__(self, vm, name):
+        self.vm, self.name = vm, name
+        self.snapshot, self.childSnapshotList = self, []
+        self.config = vm.make_config(on_snapshot=False)
+
+    def RemoveSnapshot_Task(self, removeChildren):
+        if self.vm.fail_removals:
+            self.vm.fail_removals -= 1
+            return task('session lost')
+        self.vm.snaps.remove(self)
+        return task()
+
+
+class VM:
+    """One VM with a .vmx, an .nvram and a single 2 MB disk."""
+    D = '[ds1] web/web.vmdk'
+    F = '[ds1] web/web-flat.vmdk'
+
+    def __init__(self, store):
+        self.store, self.snaps, self.generation = store, [], 1
+        self.fail_removals = 0
+        self.changed_since: set[str] = set()   # change IDs with later writes
+        self.cbt_reply_length = None
+        self._moId = 'vm-1'
+        self.summary = NS(config=NS(uuid='uuid-1'))
+        store.files.update({
+            '[ds1] web/web.vmx': b'config', self.D: b'descriptor',
+            self.F: b'A' * MB + bytes(MB),
+        })
+
+    def write_disk(self, data: bytes):
+        """Guest writes: same disk size, new contents."""
+        self.changed_since.add(self.change_id)
+        self.generation += 1
+        self.store.files[self.F] = data.ljust(2 * MB, b'\0')
+
+    @property
+    def change_id(self): return f'id/{self.generation}'
+
+    def make_config(self, on_snapshot):
+        backing = NS(fileName=self.D, changeId=self.change_id, parent=None)
+        if on_snapshot:
+            backing = NS(fileName='[ds1] web/web-000001.vmdk', parent=backing)
+        return NS(changeTrackingEnabled=True, hardware=NS(device=[
+            NS(key=2000, capacityInKB=2048, capacityInBytes=2 * MB, backing=backing), NS(key=4000)]))
+
+    @property
+    def config(self): return self.make_config(bool(self.snaps))
+
+    @property
+    def snapshot(self): return NS(rootSnapshotList=list(self.snaps)) if self.snaps else None
+
+    @property
+    def layoutEx(self):
+        f = lambda key, name, type: NS(key=key, name=name, type=type, size=1)
+        files = [f(0, '[ds1] web/web.vmx', 'config'), f(1, '[ds1] web/web.nvram', 'nvram'),
+                 f(2, self.D, 'diskDescriptor'), f(3, self.F, 'diskExtent'),
+                 f(4, '[ds1] web/web-ctk.vmdk', 'diskExtent')]
+        chain = [NS(fileKey=[2, 3, 4])]
+        if self.snaps:
+            files += [f(5, '[ds1] web/web-000001.vmdk', 'diskDescriptor'),
+                      f(6, '[ds1] web/web-000001-sesparse.vmdk', 'diskExtent')]
+            chain.append(NS(fileKey=[5, 6]))
+        return NS(file=files, disk=[NS(key=2000, chain=chain)])
+
+    def CreateSnapshot_Task(self, name, **kw):
+        self.snaps.append(Snapshot(self, name))
+        return task()
+
+    def QueryChangedDiskAreas(self, snapshot, deviceKey, startOffset, changeId):
+        assert isinstance(snapshot, Snapshot)
+        length = self.cbt_reply_length or 2 * MB
+        changed = changeId in self.changed_since and startOffset + length >= 2 * MB
+        return NS(startOffset=startOffset, length=length, changedArea=[1] if changed else [])
+
+
+# ── SFTP server ──────────────────────────────────────────────────────────────
+
+class _Handle(paramiko.SFTPHandle):
+    def stat(self): return paramiko.SFTPAttributes.from_stat(os.fstat(self.writefile.fileno()))
+    def chattr(self, attr):
+        self.writefile.flush()
+        os.ftruncate(self.writefile.fileno(), attr.st_size)
+        return paramiko.SFTP_OK
+
+
+def _guard(fn):
+    def wrapped(*a):
+        try:
+            return fn(*a)
+        except OSError as e:
+            return paramiko.SFTPServer.convert_errno(e.errno)
+    return wrapped
+
+
+class _SFTP(paramiko.SFTPServerInterface):
+    @_guard
+    def open(self, path, flags, attr):
+        fd = os.open(path, flags, 0o644)
+        h = _Handle(flags)
+        h.readfile = h.writefile = os.fdopen(fd, 'wb' if flags & os.O_WRONLY else 'rb')
+        return h
+
+    @_guard
+    def list_folder(self, path):
+        out = []
+        for n in os.listdir(path):
+            a = paramiko.SFTPAttributes.from_stat(os.lstat(os.path.join(path, n)))
+            a.filename = n
+            out.append(a)
+        return out
+
+    @_guard
+    def stat(self, path): return paramiko.SFTPAttributes.from_stat(os.stat(path))
+    lstat = stat
+
+    @_guard
+    def remove(self, path): os.remove(path); return paramiko.SFTP_OK
+    @_guard
+    def mkdir(self, path, attr): os.mkdir(path); return paramiko.SFTP_OK
+    @_guard
+    def rmdir(self, path): os.rmdir(path); return paramiko.SFTP_OK
+
+
+class _Auth(paramiko.ServerInterface):
+    def check_auth_password(self, u, p): return paramiko.AUTH_SUCCESSFUL
+    def get_allowed_auths(self, u): return 'password'
+    def check_channel_request(self, kind, chanid): return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_exec_request(self, channel, command):
+        def run():
+            channel.send_exit_status(subprocess.run(command, shell=True).returncode)
+            channel.close()
+        threading.Thread(target=run, daemon=True).start()
+        return True
+
+
+class SSHServer:
+    def __init__(self):
+        self.key = paramiko.RSAKey.generate(2048)
+        self.sock = socket.create_server(('127.0.0.1', 0))
+        self.port = self.sock.getsockname()[1]
+        self.transports = []
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            t = paramiko.Transport(conn)
+            t.add_server_key(self.key)
+            t.set_subsystem_handler('sftp', paramiko.SFTPServer, _SFTP)
+            self.transports.append(t)
+            t.start_server(server=_Auth())
+
+    def connect(self, host, username, password):
+        c = paramiko.SSHClient()
+        c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        c.connect('127.0.0.1', port=self.port, username='u', password='p',
+                  look_for_keys=False, allow_agent=False)
+        return c
+
+    def close(self):
+        self.sock.close()
+        for t in self.transports:
+            t.close()

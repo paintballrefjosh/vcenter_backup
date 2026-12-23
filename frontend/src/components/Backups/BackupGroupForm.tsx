@@ -228,7 +228,7 @@ export default function BackupGroupForm({ group, targets, onSubmit, onCancel }: 
           <div className="flex items-center justify-between p-3 bg-gray-800/50 rounded-lg">
             <div>
               <div className="text-sm font-medium text-gray-200">Changed Block Tracking (CBT)</div>
-              <div className="text-xs text-gray-500">Use VMware CBT for more accurate incremental deduplication</div>
+              <div className="text-xs text-gray-500">Lets incremental backups skip disks that have not changed. Without it, every backup copies every disk in full.</div>
             </div>
             <button
               type="button"

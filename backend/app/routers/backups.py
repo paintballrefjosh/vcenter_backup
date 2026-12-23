@@ -286,7 +286,10 @@ async def retry_job(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    job = await backup_service.retry_job(db, job_id)
+    try:
+        job = await backup_service.retry_job(db, job_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     return job

@@ -1,29 +1,27 @@
 import http.client as _http_client
-import io
 import json
 import os
 import re
-import shlex
 import shutil
 import ssl
 import subprocess
 import tempfile
 import time
-import urllib.request
 import urllib.parse
 from typing import List, Optional
 from datetime import datetime, timezone
 import asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, delete
+from sqlalchemy import select, func, delete, update
+from app.database import AsyncSessionLocal
 from app.models.backup import BackupJob, BackupGroup, VMBackupAssignment, JobStatus, JobType
 from app.models.vcenter import VCenterServer
 from app.models.settings import BackupTarget, TargetType
 from app.schemas.backup import BackupOverview, BackupJobRead, TriggerBackupRequest
 from app.services.storage import (
-    _smb_connect, _smb_makedirs, decrypt_value,
-    _ssh_connect, _sftp_makedirs, _sftp_rm_recursive,
+    _smb_connect, decrypt_value, _ssh_connect, _sftp_rm_recursive,
 )
+from app.services import transfer
 
 try:
     from pyVmomi import vim
@@ -144,22 +142,6 @@ def _remove_all_snapshots(vm):
     _wait_for_task(task)
 
 
-def _find_snapshot(vm, snapshot_name: str):
-    """Return the snapshot moRef if a snapshot with this name exists, else None."""
-    def search(snap_tree):
-        for snap in snap_tree:
-            if snap.name == snapshot_name:
-                return snap.snapshot
-            found = search(snap.childSnapshotList)
-            if found:
-                return found
-        return None
-
-    if not vm.snapshot:
-        return None
-    return search(vm.snapshot.rootSnapshotList)
-
-
 def _take_snapshot(vm, snapshot_name: str):
     """
     Create a snapshot and wait for completion.
@@ -189,6 +171,47 @@ def _take_snapshot(vm, snapshot_name: str):
             raise
 
 
+# Merging a snapshot that grew during a long copy can take hours.
+_SNAPSHOT_REMOVE_TIMEOUT = 6 * 3600
+
+
+def _snapshot_disks(vm, snapshot_name: str) -> tuple:
+    """Return (snapshot moRef, its disks) for the named snapshot."""
+    def search(tree):
+        for snap in tree:
+            if snap.name == snapshot_name:
+                return snap.snapshot
+            found = search(snap.childSnapshotList)
+            if found:
+                return found
+        return None
+
+    ref = search(vm.snapshot.rootSnapshotList) if vm.snapshot else None
+    if ref is None:
+        raise Exception(f"Snapshot {snapshot_name} not found after creation")
+    return ref, transfer.get_snapshot_disks(ref)
+
+
+def _remove_leftover_snapshots(vm, active_job_ids: set[int]) -> None:
+    """
+    Remove snapshots left behind by earlier jobs that failed or were
+    interrupted. Snapshots of jobs still running in this process are kept, as
+    is anything not named exactly like one of ours.
+    """
+    def names(tree):
+        for snap in tree:
+            yield snap.name
+            yield from names(snap.childSnapshotList)
+
+    if not vm.snapshot:
+        return
+    for name in list(names(vm.snapshot.rootSnapshotList)):
+        m = re.fullmatch(r'vcbackup-(\d+)', name)
+        if m and int(m.group(1)) not in active_job_ids:
+            print(f"Removing leftover snapshot {name}")
+            _remove_snapshot_by_name(vm, name)
+
+
 def _remove_snapshot_by_name(vm, snapshot_name: str):
     """Find a snapshot by name and remove it."""
     def find_snapshot(snap_tree, name):
@@ -205,7 +228,7 @@ def _remove_snapshot_by_name(vm, snapshot_name: str):
     snap_ref = find_snapshot(vm.snapshot.rootSnapshotList, snapshot_name)
     if snap_ref:
         task = snap_ref.RemoveSnapshot_Task(removeChildren=False)
-        _wait_for_task(task)
+        _wait_for_task(task, timeout_seconds=_SNAPSHOT_REMOVE_TIMEOUT)
 
 
 def _find_vm_by_name(si, vm_name: str):
@@ -236,39 +259,6 @@ def _enable_cbt(vm):
         _wait_for_task(task)
     except Exception as e:
         raise Exception(f"Failed to enable CBT: {e}")
-
-
-def _get_snapshot_disk_info(snapshot_ref) -> dict:
-    """
-    Returns {basename(filename): [device_key, change_id]} for all VirtualDisk
-    devices in the snapshot's VM config. Returns empty dict if CBT unavailable.
-    """
-    result = {}
-    try:
-        for device in snapshot_ref.config.hardware.device:
-            if not isinstance(device, vim.vm.device.VirtualDisk):
-                continue
-            backing = device.backing
-            change_id = getattr(backing, 'changeId', None)
-            if not change_id:
-                continue
-            fname = os.path.basename(backing.fileName)
-            result[fname] = [device.key, change_id]
-    except Exception:
-        pass
-    return result
-
-
-def _disk_has_changes(snapshot_ref, device_key: int, prev_change_id: str) -> bool:
-    """
-    Use CBT QueryChangedDiskAreas to check if any blocks changed since prev_change_id.
-    Returns True if changed, or True if query fails (conservative fallback).
-    """
-    try:
-        info = snapshot_ref.QueryChangedDiskAreas(device_key, 0, prev_change_id)
-        return bool(info.changedArea)
-    except Exception:
-        return True  # conservative: assume changed if CBT query fails
 
 
 def _find_datacenter_name(content, vm) -> str:
@@ -311,297 +301,6 @@ def _collect_vm_files(vm) -> list[tuple[str, int]]:
         seen.add(name)
         result.append((name, getattr(f, 'size', 0) or 0))
     return result
-
-
-def _get_http_file_size(url: str, cookie: str, ctx) -> int:
-    """Send a HEAD request and return Content-Length (0 on failure)."""
-    try:
-        req = urllib.request.Request(url, method='HEAD')
-        req.add_header('Cookie', cookie)
-        with urllib.request.urlopen(req, context=ctx, timeout=30) as resp:
-            return int(resp.headers.get('Content-Length', 0) or 0)
-    except Exception:
-        return 0
-
-
-def _get_vm_actual_total_bytes(si, vm) -> int:
-    """
-    Use HTTP HEAD requests against vCenter's datastore API to get the real
-    file sizes (i.e. the full virtual-disk extent, not thin-provisioned used).
-    Falls back to layoutEx.size if HEAD fails.
-    """
-    files_info = _collect_vm_files(vm)
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-    total = 0
-    for vmware_path, fallback_size in files_info:
-        try:
-            bracket_end = vmware_path.index(']')
-            ds_name = vmware_path[1:bracket_end]
-            rel_path = vmware_path[bracket_end + 2:]
-        except (ValueError, IndexError):
-            total += fallback_size
-            continue
-        url = (
-            f"https://{vcenter_host}/folder/"
-            + urllib.parse.quote(rel_path)
-            + "?dcPath=" + urllib.parse.quote(dc_name)
-            + "&dsName=" + urllib.parse.quote(ds_name)
-        )
-        size = _get_http_file_size(url, cookie, ctx)
-        total += size if size > 0 else fallback_size
-    return total
-
-
-def _backup_vm(si, vm, output_dir: str, tracker: ProgressTracker | None = None,
-               prev_dir: str | None = None, snapshot_ref=None,
-               prev_disk_info: dict | None = None) -> tuple[int, dict]:
-    """
-    Download the VM's base disk and config files from vCenter's datastore
-    HTTP service. Uses sparse file writing: zero-filled 1 MB blocks are
-    skipped (seek over them), drastically reducing stored size for thin-
-    provisioned disks.
-
-    If prev_dir is supplied, deduplication is applied:
-    - With snapshot_ref + prev_disk_info (CBT mode): uses QueryChangedDiskAreas to
-      detect unchanged disks — hardlinks them instead of downloading.
-    - Otherwise: compares file sizes via HTTP HEAD for hardlink decisions.
-
-    Returns (written_bytes, new_disk_info) where new_disk_info is
-    {basename: [device_key, change_id]} from the snapshot (empty if no CBT).
-    """
-    os.makedirs(output_dir, exist_ok=True)
-
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-
-    files_to_get = _collect_vm_files(vm)
-
-    # Collect new CBT disk info from snapshot (empty if CBT not enabled)
-    new_disk_info = _get_snapshot_disk_info(snapshot_ref) if snapshot_ref else {}
-
-    downloaded_bytes = 0   # total bytes from HTTP (drives progress bar)
-    written_bytes = 0      # non-zero bytes actually stored on disk
-
-    for vmware_path, _ in files_to_get:
-        try:
-            bracket_end = vmware_path.index(']')
-            ds_name = vmware_path[1:bracket_end]
-            rel_path = vmware_path[bracket_end + 2:]
-        except (ValueError, IndexError):
-            continue
-
-        url = (
-            f"https://{vcenter_host}/folder/"
-            + urllib.parse.quote(rel_path)
-            + "?dcPath=" + urllib.parse.quote(dc_name)
-            + "&dsName=" + urllib.parse.quote(ds_name)
-        )
-
-        req = urllib.request.Request(url)
-        req.add_header('Cookie', cookie)
-
-        filename = os.path.basename(rel_path)
-        file_out = os.path.join(output_dir, filename)
-
-        # --- Deduplication against previous backup (CBT or size-based) ---
-        if prev_dir:
-            prev_file = os.path.join(prev_dir, filename)
-            if os.path.isfile(prev_file):
-                unchanged = False
-                if snapshot_ref and prev_disk_info and filename in prev_disk_info:
-                    # CBT mode: query changed disk areas
-                    prev_key, prev_cid = prev_disk_info[filename]
-                    new_info = new_disk_info.get(filename)
-                    if new_info:
-                        new_key = new_info[0]
-                        unchanged = not _disk_has_changes(snapshot_ref, new_key, prev_cid)
-                else:
-                    # Size-based fallback
-                    content_length = _get_http_file_size(url, cookie, ctx)
-                    if content_length > 0 and os.path.getsize(prev_file) == content_length:
-                        unchanged = True
-                        downloaded_bytes += content_length
-
-                if unchanged:
-                    os.link(prev_file, file_out)
-                    if not (snapshot_ref and prev_disk_info and filename in prev_disk_info):
-                        pass  # downloaded_bytes already updated above for size-based
-                    else:
-                        # For CBT path, use prev file size for progress tracking
-                        downloaded_bytes += os.path.getsize(prev_file)
-                    if tracker:
-                        tracker.bytes_done = downloaded_bytes
-                    continue  # skip full download — file is unchanged
-
-        try:
-            with urllib.request.urlopen(req, context=ctx, timeout=7200) as resp:
-                with open(file_out, 'wb') as f:
-                    file_pos = 0
-                    while True:
-                        chunk = resp.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        downloaded_bytes += len(chunk)
-                        if tracker:
-                            tracker.bytes_done = downloaded_bytes
-                        # Sparse write: skip zero-filled blocks
-                        if chunk == _ZERO_1MB[:len(chunk)]:
-                            file_pos += len(chunk)
-                        else:
-                            if f.tell() != file_pos:
-                                f.seek(file_pos)
-                            f.write(chunk)
-                            written_bytes += len(chunk)
-                            file_pos += len(chunk)
-                    # Ensure file is truncated/extended to the correct logical size
-                    f.truncate(file_pos)
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                continue
-            raise
-
-    return written_bytes, new_disk_info
-
-
-class _CountingReader:
-    """Wraps a readable to count bytes as pysmb streams it to the share."""
-    def __init__(self, source, tracker: ProgressTracker | None = None, base: int = 0):
-        self.source = source
-        self.tracker = tracker
-        self.base = base   # bytes already transferred before this file
-        self.total = 0
-
-    def read(self, n=-1):
-        chunk = self.source.read(n)
-        self.total += len(chunk)
-        if self.tracker:
-            self.tracker.bytes_done = self.base + self.total
-        return chunk
-
-
-def _backup_vm_smb(si, vm, host: str, username: str, password: str,
-                   share: str, base_subpath: str,
-                   tracker: ProgressTracker | None = None) -> int:
-    """
-    Stream VM files from vCenter directly to an SMB share via pysmb.
-    Uses sparse SMB writes: contiguous non-zero regions are buffered (up to
-    64 MB) then written at the correct offset via storeFileFromOffset.
-    Zero-only blocks are skipped; after all chunks the file is extended to
-    its correct logical size by writing one byte at the final position.
-
-    Returns bytes actually written (excluding zero holes).
-    """
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-
-    files_to_get = _collect_vm_files(vm)
-
-    conn = _smb_connect(host, username, password)
-    _smb_makedirs(conn, share, base_subpath)
-
-    downloaded_bytes = 0
-    written_bytes = 0
-    _MAX_BUF = 64 * 1024 * 1024  # flush non-zero buffer at 64 MB
-
-    try:
-        for vmware_path, _ in files_to_get:
-            try:
-                bracket_end = vmware_path.index(']')
-                ds_name = vmware_path[1:bracket_end]
-                rel_path = vmware_path[bracket_end + 2:]
-            except (ValueError, IndexError):
-                continue
-
-            url = (
-                f"https://{vcenter_host}/folder/"
-                + urllib.parse.quote(rel_path)
-                + "?dcPath=" + urllib.parse.quote(dc_name)
-                + "&dsName=" + urllib.parse.quote(ds_name)
-            )
-            req = urllib.request.Request(url)
-            req.add_header('Cookie', cookie)
-
-            filename = os.path.basename(rel_path)
-            smb_file_path = f"{base_subpath.rstrip('/')}/{filename}"
-
-            try:
-                with urllib.request.urlopen(req, context=ctx, timeout=7200) as resp:
-                    file_offset = 0        # current logical position in the file
-                    buf = io.BytesIO()     # buffer for current non-zero region
-                    buf_start = None       # file offset where this buffer starts
-                    file_logical_size = 0  # total logical size seen so far
-
-                    def _flush_buf():
-                        nonlocal written_bytes
-                        if buf_start is not None and buf.tell() > 0:
-                            data = buf.getvalue()
-                            conn.storeFileFromOffset(share, smb_file_path,
-                                                     io.BytesIO(data), buf_start)
-                            written_bytes += len(data)
-                            buf.seek(0); buf.truncate()
-
-                    while True:
-                        chunk = resp.read(1024 * 1024)
-                        if not chunk:
-                            break
-                        downloaded_bytes += len(chunk)
-                        if tracker:
-                            tracker.bytes_done = downloaded_bytes
-
-                        is_zero = (chunk == _ZERO_1MB[:len(chunk)])
-                        if is_zero:
-                            _flush_buf()
-                            buf_start = None
-                        else:
-                            if buf_start is None:
-                                buf_start = file_offset
-                            buf.write(chunk)
-                            if buf.tell() >= _MAX_BUF:
-                                _flush_buf()
-                                buf_start = None
-
-                        file_offset += len(chunk)
-                        file_logical_size = file_offset
-
-                    _flush_buf()
-
-                    # Extend file to correct logical size if last region was zeros
-                    if file_logical_size > 0:
-                        conn.storeFileFromOffset(share, smb_file_path,
-                                                 io.BytesIO(b'\x00'),
-                                                 file_logical_size - 1)
-
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    continue
-                raise
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-    return written_bytes
 
 
 def _put_file_to_vcenter(vcenter_host: str, cookie: str, ctx,
@@ -748,140 +447,6 @@ def _restore_vm_smb(si, vm, host: str, username: str, password: str,
     return uploaded_bytes
 
 
-def _backup_vm_ssh(si, vm, host: str, username: str, password: str,
-                   remote_dir: str, tracker: ProgressTracker | None = None,
-                   prev_remote_dir: str | None = None, snapshot_ref=None,
-                   prev_disk_info: dict | None = None) -> tuple[int, dict]:
-    """
-    Stream VM files from vCenter directly to a remote server via SFTP.
-    Uses sparse writes: zero 1 MB blocks are skipped using seek() so the
-    remote filesystem can store them as holes if supported.
-
-    If prev_remote_dir is supplied, unchanged files are hardlinked on the
-    remote server (via `ln`). With snapshot_ref + prev_disk_info (CBT mode),
-    CBT is used for change detection instead of file-size comparison.
-
-    Returns (written_bytes, new_disk_info).
-    """
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-    files_to_get = _collect_vm_files(vm)
-
-    client = _ssh_connect(host, username, password)
-    sftp = client.open_sftp()
-    _sftp_makedirs(sftp, remote_dir)
-
-    # Collect new CBT disk info from snapshot (empty if CBT not enabled)
-    new_disk_info = _get_snapshot_disk_info(snapshot_ref) if snapshot_ref else {}
-
-    downloaded_bytes = 0
-    written_bytes = 0
-
-    try:
-        for vmware_path, _ in files_to_get:
-            try:
-                bracket_end = vmware_path.index(']')
-                ds_name = vmware_path[1:bracket_end]
-                rel_path = vmware_path[bracket_end + 2:]
-            except (ValueError, IndexError):
-                continue
-
-            url = (
-                f"https://{vcenter_host}/folder/"
-                + urllib.parse.quote(rel_path)
-                + "?dcPath=" + urllib.parse.quote(dc_name)
-                + "&dsName=" + urllib.parse.quote(ds_name)
-            )
-            req = urllib.request.Request(url)
-            req.add_header('Cookie', cookie)
-
-            filename = os.path.basename(rel_path)
-            remote_path = f"{remote_dir.rstrip('/')}/{filename}"
-
-            # --- Deduplication against previous backup (CBT or size-based) ---
-            if prev_remote_dir:
-                prev_remote_path = f"{prev_remote_dir.rstrip('/')}/{filename}"
-                try:
-                    prev_stat = sftp.stat(prev_remote_path)
-                    unchanged = False
-
-                    if snapshot_ref and prev_disk_info and filename in prev_disk_info:
-                        # CBT mode
-                        prev_key, prev_cid = prev_disk_info[filename]
-                        new_info = new_disk_info.get(filename)
-                        if new_info:
-                            unchanged = not _disk_has_changes(snapshot_ref, new_info[0], prev_cid)
-                    else:
-                        # Size-based fallback
-                        content_length = _get_http_file_size(url, cookie, ctx)
-                        if content_length > 0 and prev_stat.st_size == content_length:
-                            unchanged = True
-                            downloaded_bytes += content_length
-
-                    if unchanged:
-                        _, stdout, _ = client.exec_command(
-                            f"ln -- {shlex.quote(prev_remote_path)} {shlex.quote(remote_path)}"
-                        )
-                        if stdout.channel.recv_exit_status() == 0:
-                            if not (snapshot_ref and prev_disk_info and filename in prev_disk_info):
-                                pass  # downloaded_bytes already updated for size-based
-                            else:
-                                downloaded_bytes += prev_stat.st_size or 0
-                            if tracker:
-                                tracker.bytes_done = downloaded_bytes
-                            continue  # skip full download — file is unchanged
-                except Exception:
-                    pass  # fall through to full download
-
-            try:
-                with urllib.request.urlopen(req, context=ctx, timeout=7200) as resp:
-                    file_pos = 0
-                    with sftp.file(remote_path, 'wb') as f:
-                        while True:
-                            chunk = resp.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            downloaded_bytes += len(chunk)
-                            if tracker:
-                                tracker.bytes_done = downloaded_bytes
-
-                            if chunk == _ZERO_1MB[:len(chunk)]:
-                                file_pos += len(chunk)
-                            else:
-                                if f.tell() != file_pos:
-                                    f.seek(file_pos)
-                                f.write(chunk)
-                                written_bytes += len(chunk)
-                                file_pos += len(chunk)
-
-                        # Ensure the file has the correct logical size
-                        if file_pos > 0:
-                            f.truncate(file_pos)
-
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
-                    continue
-                raise
-    finally:
-        try:
-            sftp.close()
-        except Exception:
-            pass
-        try:
-            client.close()
-        except Exception:
-            pass
-
-    return written_bytes, new_disk_info
-
-
 def _restore_vm_ssh(si, vm, host: str, username: str, password: str,
                     remote_dir: str, tracker: ProgressTracker | None = None,
                     alt_datastore: str | None = None) -> int:
@@ -949,7 +514,74 @@ def _restore_vm_ssh(si, vm, host: str, username: str, password: str,
 
 # ── BackupService ─────────────────────────────────────────────────────────────
 
+class JobCancelled(Exception):
+    """The job's status was changed (e.g. by Stop) while it was running."""
+
+
+async def _poll_backup_progress(job_id: int, tracker: ProgressTracker) -> None:
+    """
+    Save progress every 3 seconds until cancelled. Uses its own sessions: the
+    job's session must not be shared between two tasks.
+    """
+    samples: list = []
+    while True:
+        await asyncio.sleep(3)
+        samples = (samples + [[int(time.time()), tracker.bytes_done]])[-20:]
+        try:
+            async with AsyncSessionLocal() as db:
+                await db.execute(
+                    update(BackupJob)
+                    .where(BackupJob.id == job_id, BackupJob.status == JobStatus.running)
+                    .values(size_bytes=tracker.bytes_done, speed_samples=json.dumps(samples))
+                )
+                await db.commit()
+        except Exception as e:
+            print(f"Progress update failed for job {job_id}: {e}")
+
+
+async def _keep_session_alive(si) -> None:
+    """vCenter drops sessions idle for 30 minutes; a disk copy can take longer."""
+    loop = asyncio.get_event_loop()
+    while True:
+        await asyncio.sleep(300)
+        try:
+            await loop.run_in_executor(None, si.CurrentTime)
+        except Exception as e:
+            print(f"vCenter keep-alive failed: {e}")
+
+
 class BackupService:
+    def __init__(self):
+        # Jobs executing in this process, including ones the user has stopped
+        # but whose copy has not finished yet.
+        self._active_jobs: set[int] = set()
+
+    async def _remove_job_snapshot(self, server, vm, vm_id: str, snapshot_name: str) -> Optional[str]:
+        """
+        Remove a job's snapshot, reconnecting once if the session was lost.
+        Returns an error message if it could not be removed.
+        """
+        from app.services.vcenter import vcenter_service
+        loop = asyncio.get_event_loop()
+        try:
+            await loop.run_in_executor(None, lambda: _remove_snapshot_by_name(vm, snapshot_name))
+            return None
+        except Exception as first_error:
+            print(f"Removing {snapshot_name} failed, reconnecting: {first_error}")
+        try:
+            si = await vcenter_service.connect(server)
+            if not si:
+                raise Exception(f"could not reconnect to vCenter {server.host}")
+            fresh_vm = await loop.run_in_executor(None, lambda: _find_vm_by_id(si, vm_id))
+            if not fresh_vm:
+                raise Exception("VM not found")
+            await loop.run_in_executor(
+                None, lambda: _remove_snapshot_by_name(fresh_vm, snapshot_name))
+            return None
+        except Exception as e:
+            print(f"Could not remove snapshot {snapshot_name}: {e}")
+            return f"Snapshot {snapshot_name} could not be removed: {e}"
+
     async def get_jobs_overview(self, db: AsyncSession) -> BackupOverview:
         vm_count_result = await db.execute(select(func.count(VMBackupAssignment.id)))
         total_vms = vm_count_result.scalar() or 0
@@ -990,6 +622,17 @@ class BackupService:
         await db.commit()
 
     async def execute_job(self, db: AsyncSession, job_id: int) -> None:
+        # A job that was stopped and retried may still be winding down. Leave it
+        # pending; the executor picks it up again on a later cycle.
+        if job_id in self._active_jobs:
+            return
+        self._active_jobs.add(job_id)
+        try:
+            await self._execute_job(db, job_id)
+        finally:
+            self._active_jobs.discard(job_id)
+
+    async def _execute_job(self, db: AsyncSession, job_id: int) -> None:
         from app.services.vcenter import vcenter_service
 
         # 1. Load job; skip if not found or not pending
@@ -1013,8 +656,11 @@ class BackupService:
             return
 
         snapshot_name = f"vcbackup-{job.id}"
+        vm_id = job.vm_id
         vm = None
-        si = None
+        server = None
+        snapshot_exists = False
+        files_started = False
 
         try:
             # 3. Load vCenter server
@@ -1068,209 +714,227 @@ class BackupService:
             if not vm:
                 raise Exception(f"VM id={job.vm_id} not found in vCenter {server.host}")
 
-            # 7. Enable CBT if configured (must happen before snapshot)
+            # 7. Clear snapshots leaked by earlier jobs, then make sure the base
+            #    disks we are about to copy really are the VM's current disks.
+            await self._progress(db, job, "Checking for leftover snapshots...")
+            others = self._active_jobs - {job_id}
+            await loop.run_in_executor(None, lambda: _remove_leftover_snapshots(vm, others))
+            on_snapshots = await loop.run_in_executor(
+                None, lambda: transfer.disks_running_on_snapshots(vm))
+            if on_snapshots:
+                raise Exception(
+                    "VM is running on a snapshot, so its base disks are out of date and "
+                    "backing them up would save old data. Remove the VM's snapshots and "
+                    f"retry. Affected: {', '.join(on_snapshots)}"
+                )
+
+            # 8. Enable CBT if configured (must happen before snapshot)
             if group.use_cbt:
                 await self._progress(db, job, "Enabling Changed Block Tracking (CBT)...")
                 try:
                     await loop.run_in_executor(None, lambda: _enable_cbt(vm))
                 except Exception as cbt_err:
-                    # CBT failure is non-fatal; log and continue without CBT
+                    # CBT failure is non-fatal; without it every disk is copied
                     print(f"CBT enable warning for {job.vm_name}: {cbt_err}")
 
-            # 8. Create or reuse snapshot (reuse if container restarted mid-job)
-            existing_snap = await loop.run_in_executor(None, lambda: _find_snapshot(vm, snapshot_name))
-            if existing_snap:
-                await self._progress(db, job, f"Resuming from existing snapshot {snapshot_name}...")
-            else:
-                await self._progress(db, job, f"Creating VMware snapshot {snapshot_name}...")
-                await loop.run_in_executor(None, lambda: _take_snapshot(vm, snapshot_name))
+            # 9. Snapshot, so the base disks stop changing while we copy them
+            await self._progress(db, job, f"Creating VMware snapshot {snapshot_name}...")
+            snapshot_exists = True  # set first: a failed attempt may still leave one
+            await loop.run_in_executor(None, lambda: _take_snapshot(vm, snapshot_name))
 
-            # Get snapshot reference for CBT queries
-            snapshot_ref = await loop.run_in_executor(None, lambda: _find_snapshot(vm, snapshot_name))
-
-            # 9. Get actual total size via HTTP HEAD (accounts for thin→thick expansion)
+            # 10. Work out exactly which files make up the VM
             await self._progress(db, job, "Calculating backup size...")
-            total_expected = await loop.run_in_executor(
-                None, lambda: _get_vm_actual_total_bytes(si, vm)
-            )
+
+            def _prepare():
+                ref, vm_disks = _snapshot_disks(vm, snapshot_name)
+                files = transfer.plan_backup(vm, vm_disks)
+                src = transfer.DatastoreSource(
+                    f"https://{si._stub.host.split(':')[0]}", si._stub.cookie,
+                    _find_datacenter_name(si.RetrieveContent(), vm),
+                )
+                total = sum(src.size(f.vmware_path) or f.size for f in files)
+                return ref, vm_disks, files, src, total
+
+            snapshot_ref, disks, plan, source, total_expected = (
+                await loop.run_in_executor(None, _prepare))
             tracker = ProgressTracker(total_bytes=total_expected)
             job.total_size_bytes = total_expected
             await db.commit()
 
-            # 10. Download base disk + config files to the destination target
-            safe_name = re.sub(r'[^\w\-.]', '_', job.vm_name)
+            # 11. An incremental may reuse disks from the previous backup, but
+            #     only where CBT proves them unchanged. Fulls copy everything.
+            prev_job = None
+            prev_record = None
+            if group.use_cbt and job.type == JobType.incremental:
+                prev_job_result = await db.execute(
+                    select(BackupJob).where(
+                        BackupJob.vm_id == job.vm_id,
+                        BackupJob.group_id == job.group_id,
+                        BackupJob.status == JobStatus.success,
+                        BackupJob.type != JobType.restore,
+                    ).order_by(BackupJob.end_time.desc()).limit(1)
+                )
+                prev_job = prev_job_result.scalar_one_or_none()
+                if prev_job and prev_job.cbt_change_ids:
+                    try:
+                        prev_record = json.loads(prev_job.cbt_change_ids)
+                    except ValueError:
+                        prev_record = None
 
-            # Find previous successful job for hardlink-based deduplication
-            prev_job_result = await db.execute(
-                select(BackupJob).where(
-                    BackupJob.vm_id == job.vm_id,
-                    BackupJob.group_id == job.group_id,
-                    BackupJob.status == JobStatus.success,
-                    BackupJob.type != JobType.restore,
-                ).order_by(BackupJob.end_time.desc()).limit(1)
-            )
-            prev_job = prev_job_result.scalar_one_or_none()
+            def _job_folder(name: str, jid: int) -> str:
+                safe_name = re.sub(r'[^\w\-.]', '_', name)
+                return f"{safe_name}/job_{jid}"
 
-            # Load previous CBT disk info for CBT-aware incremental deduplication
-            prev_disk_info = None
-            if group.use_cbt and prev_job and prev_job.cbt_change_ids:
-                try:
-                    prev_disk_info = json.loads(prev_job.cbt_change_ids)
-                except Exception:
-                    prev_disk_info = None
-
-            async def _poll_progress():
-                """Commit tracker.bytes_done + speed samples to DB every 3 seconds."""
-                samples: list = []
-                while True:
-                    await asyncio.sleep(3)
-                    now = int(time.time())
-                    bytes_done = tracker.bytes_done
-                    job.size_bytes = bytes_done
-                    samples.append([now, bytes_done])
-                    if len(samples) > 20:
-                        samples = samples[-20:]
-                    job.speed_samples = json.dumps(samples)
-                    await db.commit()
+            folder = _job_folder(job.vm_name, job.id)
+            prev_folder = _job_folder(prev_job.vm_name, prev_job.id) if prev_job else None
+            host = target.host or ""
+            username = target.username or ""
+            password = decrypt_value(target.password) if target.password else ""
+            base = (target.path or "").rstrip("/")
 
             if target.type == TargetType.smb:
-                smb_host = target.host or ""
-                smb_user = target.username or ""
-                smb_pass = decrypt_value(target.password) if target.password else ""
-                parts = (target.path or "").lstrip("/").split("/", 1)
-                smb_share = parts[0]
-                smb_base = ("/" + parts[1] if len(parts) > 1 else "") + f"/{safe_name}/job_{job.id}"
-                await self._progress(
-                    db, job,
-                    f"Backing up VM files to {target.name}...\n"
-                    f"server:{smb_host}\n"
-                    f"folder:/{smb_share}{smb_base}"
-                )
-                poll_task = asyncio.create_task(_poll_progress())
-                try:
-                    size_bytes = await loop.run_in_executor(
-                        None,
-                        lambda: _backup_vm_smb(si, vm, smb_host, smb_user, smb_pass, smb_share, smb_base, tracker),
-                    )
-                    new_disk_info = {}  # SMB has no hardlink dedup; no CBT disk info stored
-                finally:
-                    poll_task.cancel()
+                share, _, subpath = (target.path or "").strip("/").partition("/")
+                smb_dir = (f"/{subpath}" if subpath else "") + f"/{folder}"
+                location = f"/{share}{smb_dir}"
+
+                def _open_destination():
+                    return transfer.SMBDestination(host, username, password, share, smb_dir)
             elif target.type == TargetType.ssh:
-                ssh_host = target.host or ""
-                ssh_user = target.username or ""
-                ssh_pass = decrypt_value(target.password) if target.password else ""
-                remote_dir = f"{(target.path or '').rstrip('/')}/{safe_name}/job_{job.id}"
-                prev_safe = re.sub(r'[^\w\-.]', '_', prev_job.vm_name) if prev_job else None
-                prev_remote_dir = (
-                    f"{(target.path or '').rstrip('/')}/{prev_safe}/job_{prev_job.id}"
-                    if prev_job else None
-                )
-                await self._progress(
-                    db, job,
-                    f"Backing up VM files to {target.name}...\n"
-                    f"server:{ssh_host}\n"
-                    f"folder:{remote_dir}"
-                )
-                poll_task = asyncio.create_task(_poll_progress())
-                try:
-                    size_bytes, new_disk_info = await loop.run_in_executor(
-                        None,
-                        lambda: _backup_vm_ssh(
-                            si, vm, ssh_host, ssh_user, ssh_pass, remote_dir, tracker,
-                            prev_remote_dir, snapshot_ref, prev_disk_info,
-                        ),
-                    )
-                finally:
-                    poll_task.cancel()
+                location = f"{base}/{folder}"
+
+                def _open_destination():
+                    return transfer.SSHDestination(
+                        host, username, password, location,
+                        f"{base}/{prev_folder}" if prev_folder else None)
+            elif target.type in (TargetType.local, TargetType.nfs):
+                location = f"{base}/{folder}"
+
+                def _open_destination():
+                    return transfer.LocalDestination(
+                        location, f"{base}/{prev_folder}" if prev_folder else None)
             else:
-                output_dir = os.path.join(target.path, safe_name, f"job_{job.id}")
-                prev_safe = re.sub(r'[^\w\-.]', '_', prev_job.vm_name) if prev_job else None
-                prev_dir = (
-                    os.path.join(target.path, prev_safe, f"job_{prev_job.id}")
-                    if prev_job else None
-                )
-                server_label = target.host or "local"
-                await self._progress(
-                    db, job,
-                    f"Backing up VM files to {target.name}...\n"
-                    f"server:{server_label}\n"
-                    f"folder:{output_dir}"
-                )
-                poll_task = asyncio.create_task(_poll_progress())
+                raise Exception(f"Backing up to {target.type.value} targets is not supported")
+
+            # 12. Copy and verify
+            await self._progress(
+                db, job,
+                f"Backing up VM files to {target.name}...\n"
+                f"server:{host or 'local'}\n"
+                f"folder:{location}"
+            )
+
+            def _copy() -> int:
+                dest = _open_destination()
                 try:
-                    size_bytes, new_disk_info = await loop.run_in_executor(
-                        None, lambda: _backup_vm(
-                            si, vm, output_dir, tracker, prev_dir, snapshot_ref, prev_disk_info
-                        )
-                    )
+                    return transfer.run_backup(
+                        source, dest, vm, snapshot_ref, disks, plan, tracker, prev_record)
                 finally:
-                    poll_task.cancel()
+                    dest.close()
 
-            # 11. Remove the snapshot now that download is complete
+            helpers = [
+                asyncio.create_task(_poll_backup_progress(job_id, tracker)),
+                asyncio.create_task(_keep_session_alive(si)),
+            ]
+            files_started = True
+            try:
+                size_bytes = await loop.run_in_executor(None, _copy)
+            finally:
+                for t in helpers:
+                    t.cancel()
+                await asyncio.gather(*helpers, return_exceptions=True)
+
+            # 13. The copy is complete and verified; the snapshot can go. If that
+            #     fails the backup is still good, so report it without failing.
             await self._progress(db, job, f"Removing snapshot {snapshot_name}...")
-            await loop.run_in_executor(None, lambda: _remove_snapshot_by_name(vm, snapshot_name))
+            snapshot_error = await self._remove_job_snapshot(server, vm, vm_id, snapshot_name)
+            snapshot_exists = False
 
-            # 12. Mark success
+            # 14. Mark success, unless the job was stopped in the meantime
+            await db.refresh(job)
+            if job.status != JobStatus.running:
+                raise JobCancelled()
             job.status = JobStatus.success
             job.end_time = datetime.now(timezone.utc)
             job.size_bytes = size_bytes
-            job.error_message = None
+            job.error_message = f"Warning: {snapshot_error}"[:1024] if snapshot_error else None
             job.progress_message = None
             job.speed_samples = None
-            # Store CBT change IDs for next incremental
-            if group.use_cbt and new_disk_info:
-                job.cbt_change_ids = json.dumps(new_disk_info)
+            cbt_record = transfer.build_cbt_record(disks) if group.use_cbt else None
+            job.cbt_change_ids = json.dumps(cbt_record) if cbt_record else None
             await db.commit()
 
-            from app.services.alerts import fire_alert
-            from app.models.settings import AlertType
-            size_str = f"{size_bytes / 1073741824:.1f} GB" if size_bytes else "deduplicated"
-            await fire_alert(
-                db, AlertType.backup_complete,
-                f"Backup Complete: {job.vm_name}",
-                f"Job #{job.id} ({job.type}) completed successfully.\nSize: {size_str}",
-            )
-
         except Exception as e:
+            cancelled = isinstance(e, JobCancelled)
+            error = str(e) or type(e).__name__
+
+            # Never leave our snapshot behind: it grows until the datastore is
+            # full and makes later backups see old disks.
+            if snapshot_exists:
+                snapshot_error = await self._remove_job_snapshot(server, vm, vm_id, snapshot_name)
+                if snapshot_error:
+                    error = f"{error[:700]} | {snapshot_error}"
+
             try:
-                result2 = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
+                await db.rollback()
+                if files_started:
+                    # Partial files are useless and can be very large.
+                    try:
+                        await self.delete_job_files(db, job_id)
+                    except Exception as del_err:
+                        print(f"Could not delete partial files of job {job_id}: {del_err}")
+                if cancelled:
+                    return  # status already set by whoever stopped the job
+
+                result2 = await db.execute(
+                    select(BackupJob).where(BackupJob.id == job_id)
+                    .execution_options(populate_existing=True))
                 job = result2.scalar_one_or_none()
-                if job:
-                    job.status = JobStatus.failed
-                    job.error_message = str(e)[:1024]
-                    job.end_time = datetime.now(timezone.utc)
-                    await db.commit()
-                    from app.services.alerts import fire_alert
-                    from app.models.settings import AlertType
-                    await fire_alert(
-                        db, AlertType.backup_failed,
-                        f"Backup Failed: {job.vm_name}",
-                        f"Job #{job.id} ({job.type}) failed at step:\n{job.progress_message or 'unknown'}\n\nError: {str(e)[:512]}",
+                if not job or job.status != JobStatus.running:
+                    return
+                job.status = JobStatus.failed
+                job.error_message = error[:1024]
+                job.end_time = datetime.now(timezone.utc)
+                await db.commit()
+                from app.services.alerts import fire_alert
+                from app.models.settings import AlertType
+                await fire_alert(
+                    db, AlertType.backup_failed,
+                    f"Backup Failed: {job.vm_name}",
+                    f"Job #{job.id} ({job.type.value}) failed at step:\n{job.progress_message or 'unknown'}\n\nError: {error[:512]}",
+                )
+                # Auto-retry: create a new pending job if group.auto_retry and first attempt
+                if job.retry_count < 1:
+                    grp_result = await db.execute(
+                        select(BackupGroup).where(BackupGroup.id == job.group_id)
                     )
-                    # Auto-retry: create a new pending job if group.auto_retry and first attempt
-                    if job.retry_count < 1:
-                        try:
-                            grp_result = await db.execute(
-                                select(BackupGroup).where(BackupGroup.id == job.group_id)
-                            )
-                            grp = grp_result.scalar_one_or_none()
-                            if grp and grp.auto_retry:
-                                retry = BackupJob(
-                                    group_id=job.group_id,
-                                    vm_name=job.vm_name,
-                                    vm_id=job.vm_id,
-                                    vcenter_id=job.vcenter_id,
-                                    status=JobStatus.pending,
-                                    type=job.type,
-                                    retry_count=1,
-                                )
-                                db.add(retry)
-                                await db.commit()
-                                print(f"Auto-retry queued for {job.vm_name} (job #{job.id})")
-                        except Exception as re_err:
-                            print(f"Auto-retry scheduling error: {re_err}")
+                    grp = grp_result.scalar_one_or_none()
+                    if grp and grp.auto_retry:
+                        db.add(BackupJob(
+                            group_id=job.group_id,
+                            vm_name=job.vm_name,
+                            vm_id=job.vm_id,
+                            vcenter_id=job.vcenter_id,
+                            status=JobStatus.pending,
+                            type=job.type,
+                            retry_count=1,
+                        ))
+                        await db.commit()
+                        print(f"Auto-retry queued for {job.vm_name} (job #{job.id})")
             except Exception as inner_e:
                 print(f"Failed to record job failure for job {job_id}: {inner_e}")
+            return
+
+        # Outside the try: an alert problem must not undo a finished backup.
+        try:
+            from app.services.alerts import fire_alert
+            from app.models.settings import AlertType
+            body = (f"Job #{job.id} ({job.type.value}) completed successfully.\n"
+                    f"Written: {size_bytes / 1073741824:.1f} GB")
+            if snapshot_error:
+                body += f"\n\nWarning: {snapshot_error}"
+            await fire_alert(db, AlertType.backup_complete, f"Backup Complete: {job.vm_name}", body)
+        except Exception as alert_err:
+            print(f"Completion alert failed for job {job_id}: {alert_err}")
 
     async def trigger_backup(
         self, db: AsyncSession, request: TriggerBackupRequest,
@@ -1388,6 +1052,10 @@ class BackupService:
         job = result.scalar_one_or_none()
         if not job:
             return None
+        # A retry starts by clearing the job's folder, so retrying a successful
+        # job would delete a good backup.
+        if job.status != JobStatus.failed:
+            raise ValueError("Only failed jobs can be retried")
         job.status = JobStatus.pending
         job.error_message = None
         job.start_time = None
@@ -1669,6 +1337,14 @@ class BackupService:
             # Remove all snapshots so disk pointers are clean
             await self._progress(db, job, "Removing all snapshots...")
             await loop.run_in_executor(None, lambda: _remove_all_snapshots(vm))
+
+            # A restore overwrites disks behind CBT's back, so change IDs recorded
+            # before it can no longer show what differs. Force a fresh copy next time.
+            vm_ids = await loop.run_in_executor(
+                None, lambda: [vm.summary.config.uuid, str(vm._moId)])
+            await db.execute(
+                update(BackupJob).where(BackupJob.vm_id.in_(vm_ids)).values(cbt_change_ids=None))
+            await db.commit()
 
             tracker = ProgressTracker()
 
