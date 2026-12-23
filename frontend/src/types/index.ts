@@ -112,6 +112,7 @@ export interface BackupJob {
   retry_count: number;
   cbt_change_ids: string | null;
   parent_job_id: number | null;
+  verified: boolean;
   restore_vm_name: string | null;
   restore_datastore: string | null;
   created_at: string;

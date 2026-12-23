@@ -1,13 +1,9 @@
-import http.client as _http_client
 import json
 import os
 import re
 import shutil
-import ssl
 import subprocess
-import tempfile
 import time
-import urllib.parse
 from typing import List, Optional
 from datetime import datetime, timezone
 import asyncio
@@ -134,14 +130,6 @@ def _power_off_vm(vm):
     _wait_for_task(task)
 
 
-def _remove_all_snapshots(vm):
-    """Remove all snapshots from a VM (no-op if there are none)."""
-    if not vm.snapshot:
-        return
-    task = vm.RemoveAllSnapshots_Task()
-    _wait_for_task(task)
-
-
 def _take_snapshot(vm, snapshot_name: str):
     """
     Create a snapshot and wait for completion.
@@ -231,22 +219,21 @@ def _remove_snapshot_by_name(vm, snapshot_name: str):
         _wait_for_task(task, timeout_seconds=_SNAPSHOT_REMOVE_TIMEOUT)
 
 
-def _find_vm_by_name(si, vm_name: str):
-    """Find a VM by display name (first match)."""
+def _find_vm_by_unique_name(si, vm_name: str):
+    """Find a VM by display name. Raises if there is none, or more than one."""
     content = si.RetrieveContent()
     container = content.viewManager.CreateContainerView(
         content.rootFolder, [vim.VirtualMachine], True
     )
-    found = None
-    for vm in container.view:
-        try:
-            if vm.name == vm_name:
-                found = vm
-                break
-        except Exception:
-            continue
-    container.Destroy()
-    return found
+    try:
+        found = [vm for vm in container.view if vm.name == vm_name]
+    finally:
+        container.Destroy()
+    if not found:
+        raise Exception(f"VM '{vm_name}' not found in vCenter")
+    if len(found) > 1:
+        raise Exception(f"{len(found)} VMs are named '{vm_name}'; rename one so the target is clear")
+    return found[0]
 
 
 def _enable_cbt(vm):
@@ -281,235 +268,6 @@ def _find_datacenter_name(content, vm) -> str:
     except Exception:
         pass
     return "ha-datacenter"
-
-
-def _collect_vm_files(vm) -> list[tuple[str, int]]:
-    """Return [(vmware_path, file_size_bytes), ...] for all base VM files."""
-    result = []
-    seen: set[str] = set()
-    for f in vm.layoutEx.file:
-        if f.type not in ('config', 'diskDescriptor', 'diskExtent', 'nvram'):
-            continue
-        name: str = f.name
-        if name in seen:
-            continue
-        base = os.path.basename(name)
-        if re.search(r'-\d{6}(-delta)?\.vmdk$', base, re.IGNORECASE):
-            continue
-        if 'snapshot' in base.lower():
-            continue
-        seen.add(name)
-        result.append((name, getattr(f, 'size', 0) or 0))
-    return result
-
-
-def _put_file_to_vcenter(vcenter_host: str, cookie: str, ctx,
-                          dc_name: str, ds_name: str, rel_path: str,
-                          file_obj, file_size: int,
-                          tracker: ProgressTracker | None = None,
-                          tracker_base: int = 0) -> int:
-    """PUT a file to vCenter's datastore HTTP API. Returns bytes sent."""
-    path_with_params = (
-        "/folder/" + urllib.parse.quote(rel_path)
-        + "?dcPath=" + urllib.parse.quote(dc_name)
-        + "&dsName=" + urllib.parse.quote(ds_name)
-    )
-    conn = _http_client.HTTPSConnection(vcenter_host, context=ctx, timeout=7200)
-    conn.connect()
-    try:
-        conn.putrequest('PUT', path_with_params)
-        conn.putheader('Cookie', cookie)
-        conn.putheader('Content-Type', 'application/octet-stream')
-        conn.putheader('Content-Length', str(file_size))
-        conn.endheaders()
-        sent = 0
-        while True:
-            chunk = file_obj.read(1024 * 1024)
-            if not chunk:
-                break
-            conn.send(chunk)
-            sent += len(chunk)
-            if tracker:
-                tracker.bytes_done = tracker_base + sent
-        resp = conn.getresponse()
-        resp.read()
-        if resp.status not in (200, 201):
-            raise Exception(f"PUT {os.path.basename(rel_path)} failed: {resp.status} {resp.reason}")
-        return sent
-    finally:
-        conn.close()
-
-
-def _restore_vm_local(si, vm, backup_dir: str, tracker: ProgressTracker | None = None,
-                      alt_datastore: str | None = None) -> int:
-    """
-    Upload all files from a local backup directory back to the vCenter
-    datastore using HTTP PUT.  Returns total bytes uploaded.
-
-    If alt_datastore is given, all files are uploaded to that datastore
-    (same relative path, different datastore name).
-    """
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-
-    # Map filename → (ds_name, rel_path) from VM's current layout
-    vcenter_path_map: dict[str, tuple[str, str]] = {}
-    for vmware_path, _ in _collect_vm_files(vm):
-        try:
-            bracket_end = vmware_path.index(']')
-            ds_name = vmware_path[1:bracket_end]
-            rel_path = vmware_path[bracket_end + 2:]
-            if alt_datastore:
-                ds_name = alt_datastore
-            vcenter_path_map[os.path.basename(rel_path)] = (ds_name, rel_path)
-        except (ValueError, IndexError):
-            continue
-
-    uploaded_bytes = 0
-    for filename in os.listdir(backup_dir):
-        local_path = os.path.join(backup_dir, filename)
-        if not os.path.isfile(local_path):
-            continue
-        if filename not in vcenter_path_map:
-            continue
-        ds_name, rel_path = vcenter_path_map[filename]
-        file_size = os.path.getsize(local_path)
-        with open(local_path, 'rb') as f:
-            sent = _put_file_to_vcenter(
-                vcenter_host, cookie, ctx, dc_name, ds_name, rel_path,
-                f, file_size, tracker, uploaded_bytes,
-            )
-            uploaded_bytes += sent
-
-    return uploaded_bytes
-
-
-def _restore_vm_smb(si, vm, host: str, username: str, password: str,
-                    share: str, smb_job_path: str,
-                    tracker: ProgressTracker | None = None,
-                    alt_datastore: str | None = None) -> int:
-    """
-    Download each file from an SMB backup path into a temp buffer, then
-    upload it to the vCenter datastore via HTTP PUT.
-    Returns total bytes uploaded.
-    """
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-
-    vcenter_path_map: dict[str, tuple[str, str]] = {}
-    for vmware_path, _ in _collect_vm_files(vm):
-        try:
-            bracket_end = vmware_path.index(']')
-            ds_name = vmware_path[1:bracket_end]
-            rel_path = vmware_path[bracket_end + 2:]
-            if alt_datastore:
-                ds_name = alt_datastore
-            vcenter_path_map[os.path.basename(rel_path)] = (ds_name, rel_path)
-        except (ValueError, IndexError):
-            continue
-
-    conn = _smb_connect(host, username, password)
-    uploaded_bytes = 0
-    try:
-        entries = conn.listPath(share, smb_job_path)
-        for entry in entries:
-            if entry.filename in ('.', '..'):
-                continue
-            filename = entry.filename
-            if filename not in vcenter_path_map:
-                continue
-            ds_name, rel_path = vcenter_path_map[filename]
-            with tempfile.TemporaryFile() as tmp:
-                conn.retrieveFile(share, f"{smb_job_path}/{filename}", tmp)
-                file_size = tmp.seek(0, 2)
-                tmp.seek(0)
-                sent = _put_file_to_vcenter(
-                    vcenter_host, cookie, ctx, dc_name, ds_name, rel_path,
-                    tmp, file_size, tracker, uploaded_bytes,
-                )
-                uploaded_bytes += sent
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-
-    return uploaded_bytes
-
-
-def _restore_vm_ssh(si, vm, host: str, username: str, password: str,
-                    remote_dir: str, tracker: ProgressTracker | None = None,
-                    alt_datastore: str | None = None) -> int:
-    """
-    Download each file from a remote SSH backup directory into a temp file,
-    then upload it to the vCenter datastore via HTTP PUT.
-    Returns total bytes uploaded.
-    """
-    vcenter_host = si._stub.host.split(':')[0]
-    cookie = si._stub.cookie
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    content = si.RetrieveContent()
-    dc_name = _find_datacenter_name(content, vm)
-
-    vcenter_path_map: dict[str, tuple[str, str]] = {}
-    for vmware_path, _ in _collect_vm_files(vm):
-        try:
-            bracket_end = vmware_path.index(']')
-            ds_name = vmware_path[1:bracket_end]
-            rel_path = vmware_path[bracket_end + 2:]
-            if alt_datastore:
-                ds_name = alt_datastore
-            vcenter_path_map[os.path.basename(rel_path)] = (ds_name, rel_path)
-        except (ValueError, IndexError):
-            continue
-
-    client = _ssh_connect(host, username, password)
-    sftp = client.open_sftp()
-    uploaded_bytes = 0
-
-    try:
-        try:
-            entries = sftp.listdir(remote_dir)
-        except FileNotFoundError:
-            raise Exception(f"Backup directory not found on SSH server: {remote_dir}")
-
-        for filename in entries:
-            if filename not in vcenter_path_map:
-                continue
-            ds_name, rel_path = vcenter_path_map[filename]
-            remote_path = f"{remote_dir.rstrip('/')}/{filename}"
-            file_size = sftp.stat(remote_path).st_size
-            with tempfile.TemporaryFile() as tmp:
-                sftp.getfo(remote_path, tmp)
-                tmp.seek(0)
-                sent = _put_file_to_vcenter(
-                    vcenter_host, cookie, ctx, dc_name, ds_name, rel_path,
-                    tmp, file_size, tracker, uploaded_bytes,
-                )
-                uploaded_bytes += sent
-    finally:
-        try:
-            sftp.close()
-        except Exception:
-            pass
-        try:
-            client.close()
-        except Exception:
-            pass
-
-    return uploaded_bytes
 
 
 # ── BackupService ─────────────────────────────────────────────────────────────
@@ -555,6 +313,70 @@ class BackupService:
         # Jobs executing in this process, including ones the user has stopped
         # but whose copy has not finished yet.
         self._active_jobs: set[int] = set()
+        # (vcenter id, VM moId) → job working on it. A VM must never be backed up
+        # while it is being restored, or restored by two jobs at once.
+        self._busy_vms: dict[tuple, int] = {}
+        # Running restore job → the backup it reads from.
+        self._restore_sources: dict[int, int] = {}
+
+    def _claim_vm(self, vcenter_id: int, vm, job_id: int) -> None:
+        owner = self._busy_vms.setdefault((vcenter_id, str(vm._moId)), job_id)
+        if owner != job_id:
+            raise Exception(f"Job #{owner} is already working on this VM")
+
+    async def _run_exclusive(self, job_id: int, run) -> None:
+        # A job that was stopped and retried may still be winding down. Leave it
+        # pending; the executor picks it up again on a later cycle.
+        if job_id in self._active_jobs:
+            return
+        self._active_jobs.add(job_id)
+        try:
+            await run()
+        finally:
+            self._active_jobs.discard(job_id)
+            self._restore_sources.pop(job_id, None)
+            for key in [k for k, owner in self._busy_vms.items() if owner == job_id]:
+                del self._busy_vms[key]
+
+    async def backups_being_restored(self, db: AsyncSession) -> set[int]:
+        """IDs of backups that a queued or running restore depends on."""
+        result = await db.execute(
+            select(BackupJob.source_job_id).where(
+                BackupJob.type == JobType.restore,
+                BackupJob.status.in_([JobStatus.pending, JobStatus.running]),
+                BackupJob.source_job_id.is_not(None),
+            ))
+        return set(result.scalars().all()) | set(self._restore_sources.values())
+
+    @staticmethod
+    def _storage_for(target: BackupTarget, job: BackupJob, prev_job: Optional[BackupJob] = None):
+        """
+        Where a job's files live. Returns (display path, function that connects
+        and returns the matching transfer.*Destination).
+        """
+        def folder(j: BackupJob) -> str:
+            safe_name = re.sub(r'[^\w\-.]', '_', j.vm_name)
+            return f"{safe_name}/job_{j.id}"
+
+        host = target.host or ""
+        username = target.username or ""
+        password = decrypt_value(target.password) if target.password else ""
+
+        if target.type == TargetType.smb:
+            share, _, subpath = (target.path or "").strip("/").partition("/")
+            smb_dir = (f"/{subpath}" if subpath else "") + f"/{folder(job)}"
+            return f"/{share}{smb_dir}", lambda: transfer.SMBDestination(
+                host, username, password, share, smb_dir)
+
+        base = (target.path or "").rstrip("/")
+        path = f"{base}/{folder(job)}"
+        prev_path = f"{base}/{folder(prev_job)}" if prev_job else None
+        if target.type == TargetType.ssh:
+            return path, lambda: transfer.SSHDestination(
+                host, username, password, path, prev_path)
+        if target.type in (TargetType.local, TargetType.nfs):
+            return path, lambda: transfer.LocalDestination(path, prev_path)
+        raise Exception(f"{target.type.value} targets are not supported")
 
     async def _remove_job_snapshot(self, server, vm, vm_id: str, snapshot_name: str) -> Optional[str]:
         """
@@ -622,15 +444,7 @@ class BackupService:
         await db.commit()
 
     async def execute_job(self, db: AsyncSession, job_id: int) -> None:
-        # A job that was stopped and retried may still be winding down. Leave it
-        # pending; the executor picks it up again on a later cycle.
-        if job_id in self._active_jobs:
-            return
-        self._active_jobs.add(job_id)
-        try:
-            await self._execute_job(db, job_id)
-        finally:
-            self._active_jobs.discard(job_id)
+        await self._run_exclusive(job_id, lambda: self._execute_job(db, job_id))
 
     async def _execute_job(self, db: AsyncSession, job_id: int) -> None:
         from app.services.vcenter import vcenter_service
@@ -714,6 +528,8 @@ class BackupService:
             if not vm:
                 raise Exception(f"VM id={job.vm_id} not found in vCenter {server.host}")
 
+            self._claim_vm(server.id, vm, job_id)
+
             # 7. Clear snapshots leaked by earlier jobs, then make sure the base
             #    disks we are about to copy really are the VM's current disks.
             await self._progress(db, job, "Checking for leftover snapshots...")
@@ -781,50 +597,18 @@ class BackupService:
                     except ValueError:
                         prev_record = None
 
-            def _job_folder(name: str, jid: int) -> str:
-                safe_name = re.sub(r'[^\w\-.]', '_', name)
-                return f"{safe_name}/job_{jid}"
-
-            folder = _job_folder(job.vm_name, job.id)
-            prev_folder = _job_folder(prev_job.vm_name, prev_job.id) if prev_job else None
-            host = target.host or ""
-            username = target.username or ""
-            password = decrypt_value(target.password) if target.password else ""
-            base = (target.path or "").rstrip("/")
-
-            if target.type == TargetType.smb:
-                share, _, subpath = (target.path or "").strip("/").partition("/")
-                smb_dir = (f"/{subpath}" if subpath else "") + f"/{folder}"
-                location = f"/{share}{smb_dir}"
-
-                def _open_destination():
-                    return transfer.SMBDestination(host, username, password, share, smb_dir)
-            elif target.type == TargetType.ssh:
-                location = f"{base}/{folder}"
-
-                def _open_destination():
-                    return transfer.SSHDestination(
-                        host, username, password, location,
-                        f"{base}/{prev_folder}" if prev_folder else None)
-            elif target.type in (TargetType.local, TargetType.nfs):
-                location = f"{base}/{folder}"
-
-                def _open_destination():
-                    return transfer.LocalDestination(
-                        location, f"{base}/{prev_folder}" if prev_folder else None)
-            else:
-                raise Exception(f"Backing up to {target.type.value} targets is not supported")
+            location, open_destination = self._storage_for(target, job, prev_job)
 
             # 12. Copy and verify
             await self._progress(
                 db, job,
                 f"Backing up VM files to {target.name}...\n"
-                f"server:{host or 'local'}\n"
+                f"server:{target.host or 'local'}\n"
                 f"folder:{location}"
             )
 
             def _copy() -> int:
-                dest = _open_destination()
+                dest = open_destination()
                 try:
                     return transfer.run_backup(
                         source, dest, vm, snapshot_ref, disks, plan, tracker, prev_record)
@@ -861,6 +645,7 @@ class BackupService:
             job.speed_samples = None
             cbt_record = transfer.build_cbt_record(disks) if group.use_cbt else None
             job.cbt_change_ids = json.dumps(cbt_record) if cbt_record else None
+            job.verified = True
             await db.commit()
 
         except Exception as e:
@@ -1250,6 +1035,13 @@ class BackupService:
         return {"bytes_saved": bytes_saved, "files_processed": files_processed}
 
     async def execute_restore(self, db: AsyncSession, job_id: int) -> None:
+        await self._run_exclusive(job_id, lambda: self._execute_restore(db, job_id))
+
+    async def _execute_restore(self, db: AsyncSession, job_id: int) -> None:
+        """
+        Overwrite a VM's disks with those of a backup. Everything that can be
+        checked is checked before the VM is touched.
+        """
         from app.services.vcenter import vcenter_service
 
         result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
@@ -1259,173 +1051,136 @@ class BackupService:
 
         job.status = JobStatus.running
         job.start_time = datetime.now(timezone.utc)
-        job.progress_message = "Starting restore..."
+        job.progress_message = "Checking backup and VM..."
         await db.commit()
 
-        if not PYVMOMI_AVAILABLE:
-            job.status = JobStatus.failed
-            job.error_message = "pyVmomi is not installed; cannot execute restore"
-            job.end_time = datetime.now(timezone.utc)
-            await db.commit()
-            return
+        async def _stop_if_cancelled():
+            await db.refresh(job)
+            if job.status != JobStatus.running:
+                raise JobCancelled()
 
+        overwriting = False
+        loop = asyncio.get_event_loop()
         try:
-            # Load source backup job
+            if not PYVMOMI_AVAILABLE:
+                raise Exception("pyVmomi is not installed; cannot execute restore")
+            if job.restore_datastore:
+                raise Exception("Restoring to another datastore is not supported")
+
+            # ── Checks: nothing below changes the VM's data ──
             if job.source_job_id is None:
-                raise Exception("Restore job has no source_job_id")
-            source_result = await db.execute(
-                select(BackupJob).where(BackupJob.id == job.source_job_id)
-            )
-            source_job = source_result.scalar_one_or_none()
-            if not source_job:
-                raise Exception(f"Source backup job {job.source_job_id} not found")
-
-            # Load vCenter server
-            if job.vcenter_id is None:
-                raise Exception("No vCenter server associated with this job")
-            server_result = await db.execute(
-                select(VCenterServer).where(VCenterServer.id == job.vcenter_id)
-            )
-            server = server_result.scalar_one_or_none()
+                raise Exception("The backup for this restore no longer exists")
+            self._restore_sources[job_id] = job.source_job_id
+            source_job = await db.get(BackupJob, job.source_job_id)
+            if not source_job or source_job.status != JobStatus.success:
+                raise Exception(f"Backup job {job.source_job_id} is not available")
+            server = await db.get(VCenterServer, job.vcenter_id) if job.vcenter_id else None
             if not server:
-                raise Exception(f"vCenter server with id={job.vcenter_id} not found")
-
-            # Load group + target from the source job
-            if source_job.group_id is None:
-                raise Exception("Source backup job has no backup group")
-            group_result = await db.execute(
-                select(BackupGroup).where(BackupGroup.id == source_job.group_id)
-            )
-            group = group_result.scalar_one_or_none()
-            if not group or not group.target_id:
-                raise Exception("Source job's backup group has no target configured")
-            target_result = await db.execute(
-                select(BackupTarget).where(BackupTarget.id == group.target_id)
-            )
-            target = target_result.scalar_one_or_none()
+                raise Exception("No vCenter server associated with this job")
+            group = await db.get(BackupGroup, source_job.group_id) if source_job.group_id else None
+            target = await db.get(BackupTarget, group.target_id) if group and group.target_id else None
             if not target or not target.path:
-                raise Exception("Backup target not found or has no path configured")
+                raise Exception("The backup's group has no destination configured")
 
-            # Connect to vCenter
-            await self._progress(db, job, f"Connecting to vCenter {server.host}...")
             si = await vcenter_service.connect(server)
             if not si:
                 raise Exception(f"Could not connect to vCenter: {server.host}")
-
-            loop = asyncio.get_event_loop()
-
-            # Determine restore target VM (alternate or original)
-            alt_vm_name = job.restore_vm_name
-            alt_datastore = job.restore_datastore or None
-            target_vm_name = alt_vm_name or job.vm_name
-
-            if alt_vm_name:
-                await self._progress(db, job, f"Locating alternate VM {alt_vm_name}...")
-                vm = await loop.run_in_executor(None, lambda: _find_vm_by_name(si, alt_vm_name))
-                if not vm:
-                    raise Exception(f"Alternate VM '{alt_vm_name}' not found in vCenter {server.host}")
+            if job.restore_vm_name:
+                name = job.restore_vm_name
+                vm = await loop.run_in_executor(None, lambda: _find_vm_by_unique_name(si, name))
             else:
-                await self._progress(db, job, f"Locating VM {job.vm_name}...")
-                vm = await loop.run_in_executor(None, lambda: _find_vm_by_id(si, job.vm_id))
+                vm_id = job.vm_id
+                vm = await loop.run_in_executor(None, lambda: _find_vm_by_id(si, vm_id))
                 if not vm:
-                    raise Exception(f"VM id={job.vm_id} not found in vCenter {server.host}")
+                    raise Exception(f"VM id={vm_id} not found in vCenter {server.host}")
+            self._claim_vm(server.id, vm, job_id)
 
-            # Power off VM
-            await self._progress(db, job, f"Powering off VM {target_vm_name}...")
+            location, open_storage = self._storage_for(target, source_job)
+            others = self._active_jobs - {job_id}
+
+            def _check():
+                storage = open_storage()
+                try:
+                    files = storage.list_files()
+                except FileNotFoundError:
+                    raise Exception(f"Backup folder not found: {location}")
+                finally:
+                    storage.close()
+                _remove_leftover_snapshots(vm, others)
+                if vm.snapshot or transfer.disks_running_on_snapshots(vm):
+                    raise Exception(
+                        "The VM has snapshots, which a restore would destroy. "
+                        "Remove them in vCenter, then retry."
+                    )
+                items = transfer.plan_restore(vm, files)
+                src = transfer.DatastoreSource(
+                    f"https://{si._stub.host.split(':')[0]}", si._stub.cookie,
+                    _find_datacenter_name(si.RetrieveContent(), vm),
+                )
+                return items, src, [vm.summary.config.uuid, str(vm._moId)]
+
+            items, source, vm_ids = await loop.run_in_executor(None, _check)
+            tracker = ProgressTracker(total_bytes=sum(i.size for i in items))
+            job.total_size_bytes = tracker.total_bytes
+            await _stop_if_cancelled()
+
+            # ── Point of no return ──
+            await self._progress(db, job, "Powering off VM...")
             await loop.run_in_executor(None, lambda: _power_off_vm(vm))
-
-            # Remove all snapshots so disk pointers are clean
-            await self._progress(db, job, "Removing all snapshots...")
-            await loop.run_in_executor(None, lambda: _remove_all_snapshots(vm))
 
             # A restore overwrites disks behind CBT's back, so change IDs recorded
             # before it can no longer show what differs. Force a fresh copy next time.
-            vm_ids = await loop.run_in_executor(
-                None, lambda: [vm.summary.config.uuid, str(vm._moId)])
             await db.execute(
                 update(BackupJob).where(BackupJob.vm_id.in_(vm_ids)).values(cbt_change_ids=None))
             await db.commit()
 
-            tracker = ProgressTracker()
+            await self._progress(
+                db, job, f"Restoring {len(items)} disk(s) from {target.name}...\nfolder:{location}")
 
-            async def _poll_progress():
-                while True:
-                    await asyncio.sleep(3)
-                    job.size_bytes = tracker.bytes_done
-                    await db.commit()
-
-            src_safe = re.sub(r'[^\w\-.]', '_', source_job.vm_name)
-            safe_name = src_safe  # backup files are stored under source VM's safe name
-
-            if target.type == TargetType.smb:
-                smb_host = target.host or ""
-                smb_user = target.username or ""
-                smb_pass = decrypt_value(target.password) if target.password else ""
-                parts = (target.path or "").lstrip("/").split("/", 1)
-                smb_share = parts[0]
-                smb_base = (
-                    ("/" + parts[1] if len(parts) > 1 else "")
-                    + f"/{safe_name}/job_{source_job.id}"
-                )
-                await self._progress(db, job, f"Restoring VM files from {target.name}...")
-                poll_task = asyncio.create_task(_poll_progress())
+            def _upload() -> int:
+                storage = open_storage()
                 try:
-                    uploaded = await loop.run_in_executor(
-                        None,
-                        lambda: _restore_vm_smb(
-                            si, vm, smb_host, smb_user, smb_pass, smb_share, smb_base,
-                            tracker, alt_datastore
-                        ),
-                    )
+                    return transfer.run_restore(source, storage, items, tracker)
                 finally:
-                    poll_task.cancel()
-            elif target.type == TargetType.ssh:
-                ssh_host = target.host or ""
-                ssh_user = target.username or ""
-                ssh_pass = decrypt_value(target.password) if target.password else ""
-                ssh_backup_dir = f"{(target.path or '').rstrip('/')}/{safe_name}/job_{source_job.id}"
-                await self._progress(db, job, f"Restoring VM files from {target.name}...")
-                poll_task = asyncio.create_task(_poll_progress())
-                try:
-                    uploaded = await loop.run_in_executor(
-                        None,
-                        lambda: _restore_vm_ssh(
-                            si, vm, ssh_host, ssh_user, ssh_pass, ssh_backup_dir,
-                            tracker, alt_datastore
-                        ),
-                    )
-                finally:
-                    poll_task.cancel()
-            else:
-                backup_dir = os.path.join(target.path, safe_name, f"job_{source_job.id}")
-                if not os.path.isdir(backup_dir):
-                    raise Exception(f"Backup directory not found: {backup_dir}")
-                await self._progress(db, job, f"Restoring VM files from {target.name}...")
-                poll_task = asyncio.create_task(_poll_progress())
-                try:
-                    uploaded = await loop.run_in_executor(
-                        None, lambda: _restore_vm_local(si, vm, backup_dir, tracker, alt_datastore)
-                    )
-                finally:
-                    poll_task.cancel()
+                    storage.close()
 
-            # Mark success
+            helpers = [
+                asyncio.create_task(_poll_backup_progress(job_id, tracker)),
+                asyncio.create_task(_keep_session_alive(si)),
+            ]
+            overwriting = True
+            try:
+                uploaded = await loop.run_in_executor(None, _upload)
+            finally:
+                for t in helpers:
+                    t.cancel()
+                await asyncio.gather(*helpers, return_exceptions=True)
+            overwriting = False
+
+            await _stop_if_cancelled()
             job.status = JobStatus.success
             job.end_time = datetime.now(timezone.utc)
             job.size_bytes = uploaded
             job.error_message = None
             job.progress_message = None
+            job.speed_samples = None
             await db.commit()
 
+        except JobCancelled:
+            return  # status already set by whoever stopped the job
         except Exception as e:
+            error = (str(e) or type(e).__name__)[:800]
+            if overwriting:
+                error += (" | The VM's disks are only partly restored. It has been left powered "
+                          "off: do not start it. Retry this restore to finish.")
             try:
-                result2 = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
-                job = result2.scalar_one_or_none()
-                if job:
-                    job.status = JobStatus.failed
-                    job.error_message = str(e)[:1024]
-                    job.end_time = datetime.now(timezone.utc)
-                    await db.commit()
+                await db.rollback()
+                await db.execute(
+                    update(BackupJob)
+                    .where(BackupJob.id == job_id, BackupJob.status == JobStatus.running)
+                    .values(status=JobStatus.failed, error_message=error[:1024],
+                            end_time=datetime.now(timezone.utc)))
+                await db.commit()
             except Exception as inner_e:
                 print(f"Failed to record restore failure for job {job_id}: {inner_e}")
 
@@ -1434,6 +1189,10 @@ class BackupService:
         Delete old backup jobs (and their files) that exceed the group's retention policy.
         Enforces both max_backups count and retention_days age, whichever is stricter.
         Only applies to completed (success) non-restore jobs.
+
+        Never deletes a VM's newest backup or its newest verified backup, however
+        old, so a VM whose backups stop working keeps something to restore from.
+        Backups in use by a restore are left for a later pass.
         """
         from datetime import timedelta
 
@@ -1470,6 +1229,14 @@ class BackupService:
                     dt = dt.replace(tzinfo=None)
                 if dt < cutoff:
                     to_delete.add(job.id)
+
+        if jobs:
+            to_delete.discard(jobs[0].id)
+        newest_verified = next((j for j in jobs if j.verified), None)
+        if newest_verified:
+            to_delete.discard(newest_verified.id)
+        if to_delete:
+            to_delete -= await self.backups_being_restored(db)
 
         for jid in to_delete:
             try:

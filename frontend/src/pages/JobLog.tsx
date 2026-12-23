@@ -117,7 +117,7 @@ export default function JobLog() {
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<BackupJob | null>(null);
   const [restoreAltVm, setRestoreAltVm] = useState('');
-  const [restoreAltDs, setRestoreAltDs] = useState('');
+  const [restoreOldOk, setRestoreOldOk] = useState(false);
   const [filesBrowse, setFilesBrowse] = useState<{ job: BackupJob; files: BackupFileEntry[] | null } | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
   const { timezone } = useTimezone();
@@ -229,15 +229,14 @@ export default function JobLog() {
 
   const handleRestore = async (job: BackupJob) => {
     const altVm = restoreAltVm.trim();
-    const altDs = restoreAltDs.trim();
     setRestoreConfirm(null);
     setRestoreAltVm('');
-    setRestoreAltDs('');
+    setRestoreOldOk(false);
     setJobAction(job.id, 'restore');
     try {
       await api.post<BackupJob>(`/backups/jobs/${job.id}/restore`, {
         restore_vm_name: altVm || null,
-        restore_datastore: altDs || null,
+        allow_unverified: restoreOldOk,
       });
       const target = altVm || job.vm_name;
       setToast({ message: `Restore job queued for ${target}`, type: 'success' });
@@ -392,27 +391,32 @@ export default function JobLog() {
                 />
                 <p className="text-xs text-gray-500 mt-1">Leave blank to restore to the original VM.</p>
               </div>
-              <div>
-                <label className="label">Alternate Datastore <span className="text-gray-600 font-normal">(optional)</span></label>
-                <input
-                  className="input"
-                  placeholder="e.g. datastore2"
-                  value={restoreAltDs}
-                  onChange={(e) => setRestoreAltDs(e.target.value)}
-                />
-                <p className="text-xs text-gray-500 mt-1">Leave blank to use the VM's current datastore.</p>
-              </div>
+              {!restoreConfirm.verified && (
+                <label className="flex items-start gap-2 p-3 rounded-lg bg-amber-950/30 border border-amber-800/40 text-xs text-amber-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={restoreOldOk}
+                    onChange={(e) => setRestoreOldOk(e.target.checked)}
+                  />
+                  <span>
+                    This backup was made before backups were verified. Its disks may be much older
+                    than its date, and restoring it could roll the VM back months. Restore it anyway.
+                  </span>
+                </label>
+              )}
             </div>
             <div className="flex gap-3 justify-end">
               <button
-                onClick={() => { setRestoreConfirm(null); setRestoreAltVm(''); setRestoreAltDs(''); }}
+                onClick={() => { setRestoreConfirm(null); setRestoreAltVm(''); setRestoreOldOk(false); }}
                 className="px-4 py-2 text-sm rounded-lg bg-gray-800 text-gray-300 hover:bg-gray-700 transition-colors"
               >
                 Cancel
               </button>
               <button
                 onClick={() => handleRestore(restoreConfirm)}
-                className="px-4 py-2 text-sm rounded-lg bg-teal-700 text-white hover:bg-teal-600 transition-colors font-medium"
+                disabled={!restoreConfirm.verified && !restoreOldOk}
+                className="disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2 text-sm rounded-lg bg-teal-700 text-white hover:bg-teal-600 transition-colors font-medium"
               >
                 Restore VM
               </button>

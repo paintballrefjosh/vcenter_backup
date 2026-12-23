@@ -15,11 +15,14 @@ looks successful but cannot be trusted:
 
 Everything here is synchronous and runs in an executor thread.
 """
+import http.client
 import io
 import os
+import re
 import shlex
 import shutil
 import ssl
+import stat
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -231,6 +234,36 @@ class DatastoreSource:
             return 0
 
 
+    def put(self, vmware_path: str, reader, size: int, on_bytes: Callable[[int], None]) -> None:
+        """Overwrite a datastore file with exactly `size` bytes from reader."""
+        url = urllib.parse.urlsplit(self._request(vmware_path, 'PUT').full_url)
+        if url.scheme == 'https':
+            conn = http.client.HTTPSConnection(url.netloc, context=self.ctx, timeout=7200)
+        else:
+            conn = http.client.HTTPConnection(url.netloc, timeout=7200)
+        name = os.path.basename(url.path)
+        try:
+            conn.putrequest('PUT', f"{url.path}?{url.query}")
+            conn.putheader('Cookie', self.cookie)
+            conn.putheader('Content-Type', 'application/octet-stream')
+            conn.putheader('Content-Length', str(size))
+            conn.endheaders()
+            sent = 0
+            while sent < size:
+                chunk = reader.read(min(CHUNK_SIZE, size - sent))
+                if not chunk:
+                    raise Exception(f"Backup file for {name} ended after {sent} of {size} bytes")
+                conn.send(chunk)
+                sent += len(chunk)
+                on_bytes(len(chunk))
+            resp = conn.getresponse()
+            resp.read()
+            if resp.status not in (200, 201, 204):
+                raise Exception(f"Upload of {name} failed: HTTP {resp.status} {resp.reason}")
+        finally:
+            conn.close()
+
+
 # ── Destinations ──────────────────────────────────────────────────────────────
 #
 # Interface:
@@ -240,6 +273,8 @@ class DatastoreSource:
 #   stored_size(name)       size of a file in this job's directory
 #   link_previous(name, n)  hardlink from the previous backup if it holds this
 #                           file with exactly n bytes; False if not possible
+#   list_files()            {name: size} of the files in this job's directory
+#   open_read(name)         object with read(n) and close()
 #   close()
 
 class _FileWriter:
@@ -292,8 +327,36 @@ class LocalDestination:
         except OSError:
             return False
 
+    def list_files(self) -> dict[str, int]:
+        with os.scandir(self.job_dir) as it:
+            return {e.name: e.stat().st_size for e in it if e.is_file()}
+
+    def open_read(self, name: str):
+        return open(os.path.join(self.job_dir, name), 'rb')
+
     def close(self) -> None:
         pass
+
+
+class _SFTPReader:
+    """Sequential reader that fetches a bounded window of blocks in parallel."""
+    WINDOW = 16
+
+    def __init__(self, f, size: int):
+        self.f, self.size, self.pos = f, size, 0
+        self.buf = b''
+
+    def read(self, n: int) -> bytes:
+        if not self.buf and self.pos < self.size:
+            end = min(self.size, self.pos + self.WINDOW * CHUNK_SIZE)
+            blocks = [(o, min(CHUNK_SIZE, end - o)) for o in range(self.pos, end, CHUNK_SIZE)]
+            self.buf = memoryview(b''.join(self.f.readv(blocks)))
+            self.pos = end
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return bytes(out)
+
+    def close(self) -> None:
+        self.f.close()
 
 
 class SSHDestination:
@@ -329,6 +392,13 @@ class SSHDestination:
             f"ln -- {shlex.quote(prev)} {shlex.quote(f'{self.job_dir}/{name}')}"
         )
         return stdout.channel.recv_exit_status() == 0
+
+    def list_files(self) -> dict[str, int]:
+        return {a.filename: a.st_size for a in self.sftp.listdir_attr(self.job_dir)
+                if stat.S_ISREG(a.st_mode)}
+
+    def open_read(self, name: str) -> _SFTPReader:
+        return _SFTPReader(self.sftp.file(f"{self.job_dir}/{name}", 'rb'), self.stored_size(name))
 
     def close(self) -> None:
         for conn in (self.sftp, self.client):
@@ -378,6 +448,20 @@ class _SMBWriter:
         pass
 
 
+class _SMBReader:
+    def __init__(self, conn, share: str, path: str):
+        self.conn, self.share, self.path, self.pos = conn, share, path, 0
+
+    def read(self, n: int) -> bytes:
+        buf = io.BytesIO()
+        self.conn.retrieveFileFromOffset(self.share, self.path, buf, self.pos, n)
+        self.pos += buf.tell()
+        return buf.getvalue()
+
+    def close(self) -> None:
+        pass
+
+
 class SMBDestination:
     def __init__(self, host: str, username: str, password: str, share: str, job_dir: str):
         self.share = share
@@ -398,6 +482,13 @@ class SMBDestination:
 
     def link_previous(self, name: str, size: int) -> bool:
         return False  # not supported over SMB
+
+    def list_files(self) -> dict[str, int]:
+        return {e.filename: e.file_size for e in self.conn.listPath(self.share, self.job_dir)
+                if not e.isDirectory}
+
+    def open_read(self, name: str) -> _SMBReader:
+        return _SMBReader(self.conn, self.share, f"{self.job_dir}/{name}")
 
     def close(self) -> None:
         try:
@@ -499,3 +590,83 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
                 f"{disk_bytes[disk.device_key]} of {disk.capacity} bytes"
             )
     return written_total
+
+
+# ── Restoring ─────────────────────────────────────────────────────────────────
+
+_DISK_DATA = re.compile(r'-(flat|rdm|rdmp)\.vmdk$', re.IGNORECASE)
+
+
+@dataclass
+class RestoreItem:
+    backup_name: str        # file in the backup folder
+    vmware_path: str        # disk data file of the VM to overwrite
+    size: int
+
+
+def plan_restore(vm, backup_files: dict[str, int]) -> List[RestoreItem]:
+    """
+    Pair every disk in the backup with a disk of the VM. Changes nothing, and
+    raises unless each pairing is certain and the sizes are identical.
+
+    Only disk contents are restored. The VM keeps its own .vmx and disk
+    descriptors: those in the backup describe the VM while it was on the
+    backup's snapshot, or belong to another VM altogether.
+    """
+    backup = {n: size for n, size in backup_files.items() if _DISK_DATA.search(n)}
+    if not backup:
+        raise Exception("The backup contains no disk data")
+    for name in backup_files:
+        # Every descriptor must come with its data file.
+        if name.lower().endswith('.vmdk') and not _DISK_DATA.search(name) \
+                and not re.search(r'-(ctk|delta|sesparse)\.vmdk$|-\d{6}\.vmdk$', name, re.IGNORECASE) \
+                and not any(_DISK_DATA.sub('', d) == name[:-5] for d in backup):
+            raise Exception(f"The backup is incomplete: disk data for {name} is missing")
+
+    disks = get_snapshot_disks(vm)
+    capacity = {d.device_key: d.capacity for d in disks}
+    extents = [f for f in plan_backup(vm, disks) if f.device_key is not None]
+    if len(extents) != len(disks):
+        raise Exception("The VM has a disk made of several files, which can't be restored")
+    current = {f.filename: f for f in extents}
+
+    if all(name in current for name in backup):
+        pairs = {name: current[name] for name in backup}
+    else:
+        # Other VM, or files renamed since: pair by size if that is unambiguous.
+        sizes = sorted(backup.values())
+        if sizes != sorted(capacity.values()) or len(set(sizes)) != len(sizes):
+            raise Exception(
+                "Can't tell which backup disk belongs to which VM disk. The VM needs the "
+                "same number of disks with the same, distinct sizes. "
+                f"Backup: {backup}. VM: { {f.filename: capacity[f.device_key] for f in extents} }"
+            )
+        by_size = {capacity[f.device_key]: f for f in extents}
+        pairs = {name: by_size[size] for name, size in backup.items()}
+
+    for name, f in pairs.items():
+        if backup[name] != capacity[f.device_key]:
+            raise Exception(
+                f"Disk {f.filename} is {capacity[f.device_key]} bytes but its backup is "
+                f"{backup[name]} bytes. Set the disk to its old size, then retry."
+            )
+    return [RestoreItem(n, f.vmware_path, backup[n]) for n, f in sorted(pairs.items())]
+
+
+def run_restore(source: DatastoreSource, storage, items: List[RestoreItem], tracker=None) -> int:
+    """Upload the planned disks. Returns the bytes uploaded."""
+    def on_bytes(n: int) -> None:
+        if tracker:
+            tracker.bytes_done += n
+
+    for item in items:
+        reader = storage.open_read(item.backup_name)
+        try:
+            source.put(item.vmware_path, reader, item.size, on_bytes)
+        finally:
+            reader.close()
+        size = source.size(item.vmware_path)
+        if size != item.size:
+            raise Exception(
+                f"{item.vmware_path} is {size} bytes after upload, expected {item.size}")
+    return sum(i.size for i in items)

@@ -50,7 +50,7 @@ Create and manage named backup policies:
 | Field                  | Description                                      |
 |------------------------|--------------------------------------------------|
 | Name                   | Unique group identifier                          |
-| Retention Days         | How long to keep backup files                    |
+| Retention Days         | How long to keep backup files. The newest backup of each VM is always kept |
 | Max Backups            | Maximum number of backup copies to retain        |
 | Max Size (GB)          | Storage cap for this group                       |
 | Incremental Freq (hrs) | How often to run incremental backups             |
@@ -64,6 +64,14 @@ With VMs selected in the VM browser, choose a backup group from the dropdown and
 Shows all backup jobs with:
 - VM name, backup type, status, size, start time
 - Retry button for failed jobs (re-queues the job as pending)
+
+### Restore
+Restores the contents of a VM's disks from a successful backup, into the original VM or another VM with matching disks.
+- The backup and the VM are checked first. Nothing is changed unless every disk has a match of the same size.
+- The VM must have no snapshots. It is powered off and stays off afterwards.
+- VM settings (CPU, memory, network) and firmware (NVRAM) settings are not changed.
+- If a restore fails part-way, leave the VM off and retry the restore.
+- Backups made before verification was added need extra confirmation, because their disks may hold old data.
 
 ---
 

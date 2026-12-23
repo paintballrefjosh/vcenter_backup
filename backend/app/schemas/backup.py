@@ -60,6 +60,7 @@ class BackupJobRead(BaseModel):
     retry_count: int = 0
     cbt_change_ids: Optional[str] = None
     parent_job_id: Optional[int] = None
+    verified: bool = False
     restore_vm_name: Optional[str] = None
     restore_datastore: Optional[str] = None
     created_at: datetime
@@ -94,6 +95,8 @@ class TriggerBackupRequest(BaseModel):
 class RestoreRequest(BaseModel):
     restore_vm_name: Optional[str] = None
     restore_datastore: Optional[str] = None
+    # Required to restore a backup whose disks may hold old data
+    allow_unverified: bool = False
 
 
 class BackupOverview(BaseModel):

@@ -17,6 +17,8 @@ class Datastore:
     def __init__(self):
         self.files: dict[str, bytes] = {}
         self.truncate: set[str] = set()   # names whose download is cut short
+        self.on_put = None
+        self.fail_put: set[str] = set()
         self.on_get = None                # callback(name) before a GET is answered
         self.gets: list[str] = []
         store = self
@@ -42,11 +44,22 @@ class Datastore:
 
             def do_GET(self): self._reply(True)
             def do_HEAD(self): self._reply(False)
+
+            def do_PUT(self):
+                u = urllib.parse.urlparse(self.path)
+                ds = urllib.parse.parse_qs(u.query)['dsName'][0]
+                name = f"[{ds}] {urllib.parse.unquote(u.path)[len('/folder/'):]}"
+                if store.on_put:
+                    store.on_put(name)
+                store.files[name] = self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(500 if name in store.fail_put else 201)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
             def log_message(self, *a): pass
 
         self.server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True).start()
 
     def close(self):
         self.server.shutdown()
@@ -80,6 +93,8 @@ class VM:
     def __init__(self, store):
         self.store, self.snaps, self.generation = store, [], 1
         self.fail_removals = 0
+        self.name = 'web'
+        self.runtime = NS(powerState='poweredOn')
         self.changed_since: set[str] = set()   # change IDs with later writes
         self.cbt_reply_length = None
         self._moId = 'vm-1'
@@ -88,6 +103,10 @@ class VM:
             '[ds1] web/web.vmx': b'config', self.D: b'descriptor',
             self.F: b'A' * MB + bytes(MB),
         })
+
+    def PowerOff(self):
+        self.runtime.powerState = 'poweredOff'
+        return task()
 
     def write_disk(self, data: bytes):
         """Guest writes: same disk size, new contents."""
@@ -196,9 +215,11 @@ class _Auth(paramiko.ServerInterface):
         return True
 
 
+_HOST_KEY = paramiko.RSAKey.generate(2048)   # slow, so shared by all tests
+
+
 class SSHServer:
     def __init__(self):
-        self.key = paramiko.RSAKey.generate(2048)
         self.sock = socket.create_server(('127.0.0.1', 0))
         self.port = self.sock.getsockname()[1]
         self.transports = []
@@ -211,7 +232,7 @@ class SSHServer:
             except OSError:
                 return
             t = paramiko.Transport(conn)
-            t.add_server_key(self.key)
+            t.add_server_key(_HOST_KEY)
             t.set_subsystem_handler('sftp', paramiko.SFTPServer, _SFTP)
             self.transports.append(t)
             t.start_server(server=_Auth())

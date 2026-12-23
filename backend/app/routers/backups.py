@@ -215,6 +215,8 @@ async def delete_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job_id in await backup_service.backups_being_restored(db):
+        raise HTTPException(status_code=400, detail="A restore is using this backup")
     try:
         await backup_service.delete_job_files(db, job_id)
     except ValueError as e:
@@ -243,7 +245,7 @@ async def restore_from_job(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create a restore job from a successful backup job. Optionally restore to alternate VM/datastore."""
+    """Create a restore job from a successful backup job. Optionally restore into another VM."""
     result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
     source_job = result.scalar_one_or_none()
     if not source_job:
@@ -252,6 +254,14 @@ async def restore_from_job(
         raise HTTPException(status_code=400, detail="Can only restore from a successful backup job")
     if source_job.type == JobType.restore:
         raise HTTPException(status_code=400, detail="Cannot restore from a restore job")
+    if body.restore_datastore:
+        raise HTTPException(status_code=400, detail="Restoring to another datastore is not supported")
+    if not source_job.verified and not body.allow_unverified:
+        raise HTTPException(
+            status_code=409,
+            detail="This backup was made before backups were verified and may contain old data. "
+                   "Confirm that you want to restore it anyway.",
+        )
     restore_job = BackupJob(
         group_id=source_job.group_id,
         vm_name=source_job.vm_name,
@@ -262,7 +272,6 @@ async def restore_from_job(
         size_bytes=0,
         source_job_id=job_id,
         restore_vm_name=body.restore_vm_name or None,
-        restore_datastore=body.restore_datastore or None,
     )
     db.add(restore_job)
     await db.commit()

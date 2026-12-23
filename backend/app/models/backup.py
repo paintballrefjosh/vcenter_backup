@@ -64,6 +64,9 @@ class BackupJob(Base):
     retry_count = Column(Integer, default=0, nullable=False)
     cbt_change_ids = Column(Text, nullable=True)  # JSON: {disk_key: changeId}
     parent_job_id = Column(Integer, ForeignKey("backup_jobs.id", ondelete="SET NULL"), nullable=True)
+    # Every file was size-checked and no disk was assumed unchanged. False for
+    # backups made before those checks existed: their disks may hold old data.
+    verified = Column(Boolean, default=False, server_default="0", nullable=False)
     restore_vm_name = Column(String(255), nullable=True)
     restore_datastore = Column(String(255), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
