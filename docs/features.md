@@ -68,7 +68,7 @@ Shows all backup jobs with:
 ### Restore
 Restores the contents of a VM's disks from a successful backup, into the original VM or another VM with matching disks.
 - The backup and the VM are checked first. Nothing is changed unless every disk has a match of the same size.
-- The VM must have no snapshots. It is powered off and stays off afterwards.
+- The VM must have no snapshots. It is powered off, and can be powered on again automatically once the restore succeeds.
 - VM settings (CPU, memory, network) and firmware (NVRAM) settings are not changed.
 - If a restore fails part-way, leave the VM off and retry the restore.
 - Backups made before verification was added need extra confirmation, because their disks may hold old data.

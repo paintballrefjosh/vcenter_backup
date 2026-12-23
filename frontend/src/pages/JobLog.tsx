@@ -117,6 +117,7 @@ export default function JobLog() {
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<BackupJob | null>(null);
   const [restoreAltVm, setRestoreAltVm] = useState('');
+  const [restorePowerOn, setRestorePowerOn] = useState(false);
   const [restoreOldOk, setRestoreOldOk] = useState(false);
   const [filesBrowse, setFilesBrowse] = useState<{ job: BackupJob; files: BackupFileEntry[] | null } | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
@@ -232,11 +233,13 @@ export default function JobLog() {
     setRestoreConfirm(null);
     setRestoreAltVm('');
     setRestoreOldOk(false);
+    setRestorePowerOn(false);
     setJobAction(job.id, 'restore');
     try {
       await api.post<BackupJob>(`/backups/jobs/${job.id}/restore`, {
         restore_vm_name: altVm || null,
         allow_unverified: restoreOldOk,
+        power_on: restorePowerOn,
       });
       const target = altVm || job.vm_name;
       setToast({ message: `Restore job queued for ${target}`, type: 'success' });
@@ -391,6 +394,22 @@ export default function JobLog() {
                 />
                 <p className="text-xs text-gray-500 mt-1">Leave blank to restore to the original VM.</p>
               </div>
+              <label className="flex items-start gap-2 text-sm text-gray-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={restorePowerOn}
+                  onChange={(e) => setRestorePowerOn(e.target.checked)}
+                />
+                <span>
+                  Power on the VM when the restore finishes
+                  {restoreAltVm.trim() && (
+                    <span className="block text-xs text-amber-300 mt-0.5">
+                      The restored VM will use the original's IP address and hostname. Make sure they can't conflict.
+                    </span>
+                  )}
+                </span>
+              </label>
               {!restoreConfirm.verified && (
                 <label className="flex items-start gap-2 p-3 rounded-lg bg-amber-950/30 border border-amber-800/40 text-xs text-amber-300 cursor-pointer">
                   <input
@@ -408,7 +427,7 @@ export default function JobLog() {
             </div>
             <div className="flex gap-3 justify-end">
               <button
-                onClick={() => { setRestoreConfirm(null); setRestoreAltVm(''); setRestoreOldOk(false); }}
+                onClick={() => { setRestoreConfirm(null); setRestoreAltVm(''); setRestoreOldOk(false); setRestorePowerOn(false); }}
                 className="px-4 py-2 text-sm rounded-lg bg-gray-800 text-gray-300 hover:bg-gray-700 transition-colors"
               >
                 Cancel

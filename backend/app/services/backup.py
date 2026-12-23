@@ -130,6 +130,13 @@ def _power_off_vm(vm):
     _wait_for_task(task)
 
 
+def _power_on_vm(vm):
+    """Power on a VM if it is not already running."""
+    if str(vm.runtime.powerState) == 'poweredOn':
+        return
+    _wait_for_task(vm.PowerOn(), timeout_seconds=300)
+
+
 def _take_snapshot(vm, snapshot_name: str):
     """
     Create a snapshot and wait for completion.
@@ -1165,6 +1172,18 @@ class BackupService:
             job.progress_message = None
             job.speed_samples = None
             await db.commit()
+
+            # Only after success is saved: if the app restarted in between, an
+            # unfinished job would run again and overwrite the running VM.
+            if job.restore_power_on:
+                try:
+                    await loop.run_in_executor(None, lambda: _power_on_vm(vm))
+                except Exception as e:
+                    print(f"Power-on after restore job {job_id} failed: {e}")
+                    job.error_message = (
+                        f"Warning: the restore is complete, but the VM could not be powered on: {e}"
+                    )[:1024]
+                    await db.commit()
 
         except JobCancelled:
             return  # status already set by whoever stopped the job

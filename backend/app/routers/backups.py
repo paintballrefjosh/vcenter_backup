@@ -272,6 +272,7 @@ async def restore_from_job(
         size_bytes=0,
         source_job_id=job_id,
         restore_vm_name=body.restore_vm_name or None,
+        restore_power_on=body.power_on,
     )
     db.add(restore_job)
     await db.commit()

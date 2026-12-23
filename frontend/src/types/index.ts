@@ -115,6 +115,7 @@ export interface BackupJob {
   verified: boolean;
   restore_vm_name: string | null;
   restore_datastore: string | null;
+  restore_power_on: boolean;
   created_at: string;
 }
 

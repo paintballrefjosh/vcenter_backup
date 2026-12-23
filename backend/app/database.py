@@ -111,3 +111,7 @@ async def init_db():
             "ALTER TABLE backup_jobs "
             "ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS restore_power_on BOOLEAN NOT NULL DEFAULT FALSE"
+        ))

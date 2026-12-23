@@ -94,6 +94,7 @@ class VM:
         self.store, self.snaps, self.generation = store, [], 1
         self.fail_removals = 0
         self.name = 'web'
+        self.fail_power_on = False
         self.runtime = NS(powerState='poweredOn')
         self.changed_since: set[str] = set()   # change IDs with later writes
         self.cbt_reply_length = None
@@ -103,6 +104,12 @@ class VM:
             '[ds1] web/web.vmx': b'config', self.D: b'descriptor',
             self.F: b'A' * MB + bytes(MB),
         })
+
+    def PowerOn(self):
+        if self.fail_power_on:
+            return task('no host available')
+        self.runtime.powerState = 'poweredOn'
+        return task()
 
     def PowerOff(self):
         self.runtime.powerState = 'poweredOff'

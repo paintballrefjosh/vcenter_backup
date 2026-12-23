@@ -63,6 +63,7 @@ class BackupJobRead(BaseModel):
     verified: bool = False
     restore_vm_name: Optional[str] = None
     restore_datastore: Optional[str] = None
+    restore_power_on: bool = False
     created_at: datetime
 
     model_config = {"from_attributes": True}
@@ -97,6 +98,8 @@ class RestoreRequest(BaseModel):
     restore_datastore: Optional[str] = None
     # Required to restore a backup whose disks may hold old data
     allow_unverified: bool = False
+    # Start the VM once its disks are fully restored
+    power_on: bool = False
 
 
 class BackupOverview(BaseModel):

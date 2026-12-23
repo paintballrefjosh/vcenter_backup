@@ -99,6 +99,25 @@ async def test_restore_into_another_vm(env, monkeypatch):
     assert env.store.files[VM.F][:1] == b'B' and env.vm.runtime.powerState == 'poweredOn'
 
 
+async def test_power_on_after_restore(env):
+    good = await env.run()
+    job = await restore(env, good, restore_power_on=True)
+    assert job.status == JobStatus.success and job.error_message is None
+    assert env.vm.runtime.powerState == 'poweredOn'
+
+    env.vm.fail_power_on = True
+    job = await restore(env, good, restore_power_on=True)
+    assert job.status == JobStatus.success and 'could not be powered on' in job.error_message
+    assert env.vm.runtime.powerState == 'poweredOff'
+
+
+async def test_failed_restore_is_never_powered_on(env):
+    good = await env.run()
+    env.store.fail_put.add(VM.F)
+    job = await restore(env, good, restore_power_on=True)
+    assert job.status == JobStatus.failed and env.vm.runtime.powerState == 'poweredOff'
+
+
 async def test_failed_upload_says_so_and_can_be_retried(env):
     good = await env.run()
     env.vm.write_disk(b'B' * MB)
@@ -153,8 +172,8 @@ async def test_api_requires_confirmation_for_unverified_backups(env):
         with pytest.raises(HTTPException):
             await api.restore_from_job(
                 job.id, RestoreRequest(allow_unverified=True, restore_datastore='x'), None, db)
-        r = await api.restore_from_job(job.id, RestoreRequest(allow_unverified=True), None, db)
-        assert r.status == JobStatus.pending
+        r = await api.restore_from_job(job.id, RestoreRequest(allow_unverified=True, power_on=True), None, db)
+        assert r.status == JobStatus.pending and r.restore_power_on
         with pytest.raises(HTTPException, match='A restore is using'):
             await api.delete_job(job.id, None, db)
 
