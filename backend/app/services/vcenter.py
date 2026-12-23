@@ -1,3 +1,4 @@
+import socket
 import ssl
 import time
 import asyncio
@@ -17,23 +18,52 @@ except ImportError:
     PYVMOMI_AVAILABLE = False
 
 
+def ssl_context(verify: bool, ca_certificate: Optional[str] = None) -> ssl.SSLContext:
+    """
+    For every connection to a vCenter. With `verify`, its certificate must be
+    signed by a well-known CA or by `ca_certificate` (PEM). Raises ValueError if
+    that can't be read.
+    """
+    context = ssl.create_default_context()
+    if not verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    elif ca_certificate and ca_certificate.strip():
+        try:
+            context.load_verify_locations(cadata=ca_certificate)
+        except (ssl.SSLError, ValueError):
+            raise ValueError(
+                "The CA certificate can't be read. Paste it as text, including the "
+                "BEGIN CERTIFICATE and END CERTIFICATE lines.")
+    return context
+
+
+def check_certificate(host: str, port: int, ca_certificate: Optional[str]) -> None:
+    """
+    Raises ValueError if the certificate a vCenter presents fails the check. A
+    server that can't be reached passes: that says nothing about its certificate.
+    """
+    context = ssl_context(True, ca_certificate)
+    try:
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with context.wrap_socket(sock, server_hostname=host):
+                pass
+    except ssl.SSLCertVerificationError as e:
+        raise ValueError(f"The certificate of {host} was not accepted: {e.verify_message}")
+    except OSError:
+        pass
+
+
 class VCenterService:
     def __init__(self):
         self._connections: Dict[int, Any] = {}
-
-    def _get_ssl_context(self, verify: bool) -> ssl.SSLContext:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-        if not verify:
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_NONE
-        return context
 
     async def connect(self, server: VCenterServer) -> Optional[Any]:
         if not PYVMOMI_AVAILABLE:
             return None
         try:
             password = decrypt_value(server.password)
-            context = self._get_ssl_context(server.ssl_verify)
+            context = ssl_context(server.ssl_verify, server.ca_certificate)
             loop = asyncio.get_event_loop()
             si = await loop.run_in_executor(
                 None,
@@ -50,6 +80,13 @@ class VCenterService:
         except Exception as e:
             print(f"Failed to connect to vCenter {server.host}: {e}")
             return None
+
+    def forget(self, server_id: int) -> None:
+        """
+        Stop using a cached connection because the server's settings changed. It
+        isn't logged out: a running job may still be using it.
+        """
+        self._connections.pop(server_id, None)
 
     async def disconnect(self, server_id: int):
         if not PYVMOMI_AVAILABLE:
@@ -110,6 +147,7 @@ class VCenterService:
                     cpu_count=config.numCpu or 0,
                     vcenter_id=server.id,
                     vcenter_name=server.name,
+                    is_template=bool(config.template),
                 ))
             except Exception:
                 continue

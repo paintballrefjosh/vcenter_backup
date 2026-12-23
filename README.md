@@ -111,7 +111,7 @@ All configuration is via environment variables (`.env` file):
 | `DB_ROOT_PASSWORD`            | `changeme_root`                        | MariaDB root password                |
 | `SECRET_KEY`                  | *(change this)*                        | JWT signing key (min 32 chars)       |
 | `ALGORITHM`                   | `HS256`                                | JWT algorithm                        |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30`                                   | JWT token lifetime in minutes        |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30`                                   | JWT token lifetime in minutes. 0 means the default, not "never" |
 | `VCENTER_POLL_INTERVAL`       | `30`                                   | Seconds between vCenter polls        |
 | `WS_HEARTBEAT_INTERVAL`       | `15`                                   | WebSocket heartbeat interval seconds |
 | `CORS_ORIGINS`                | `http://localhost,http://localhost:80` | Allowed CORS origins (comma-sep)     |

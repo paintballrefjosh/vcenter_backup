@@ -425,12 +425,15 @@ Add a vCenter server.
   "port": 443,
   "username": "backup-svc@vsphere.local",
   "password": "secret",
-  "ssl_verify": false,
+  "ssl_verify": true,
+  "ca_certificate": "-----BEGIN CERTIFICATE-----\n...",
   "is_active": true
 }
 ```
 
-**Response 201:** Created server object.
+`ca_certificate` is optional: the CA to trust, as PEM text, when the vCenter's certificate isn't signed by a well-known one.
+
+**Response 201:** Created server object. **400** if `ssl_verify` is on and the vCenter's certificate fails the check.
 
 ---
 

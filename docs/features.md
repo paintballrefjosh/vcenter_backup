@@ -57,6 +57,25 @@ Create and manage named backup policies:
 | Incremental Freq (hrs) | How often to run incremental backups             |
 | Full Backup Enabled    | Toggle to enable/disable full backup schedule    |
 | Full Backup Freq (days)| How often to run full backups                    |
+| Backup Hours           | Hours in which scheduled backups may start, in the display timezone. Backups that are running when they end continue; ones still waiting start the next day. Backups you start yourself run at any time |
+| Add New VMs            | Adds VMs that appear in vCenter from then on to this group. VMs that already existed are not added. Only one group can do this |
+
+"Back up all" backs up every VM in a group now. It copies only changes where there is a good backup to build on, and leaves out VMs that already have a backup waiting or running.
+
+### Changed Block Tracking
+With "Changed Block Tracking" on, an incremental backup copies only the parts of each disk that changed since the previous backup. It works for local, NFS and SSH targets; on SMB every backup copies everything.
+
+- A disk is stored as a folder of 64 MB pieces, such as `web-flat.vmdk.pieces`. A backup has every piece, so it is complete by itself. Unchanged pieces are hard links to the previous backup's, and take no extra space
+- Deleting a backup never affects the others
+- If vCenter can't say for certain what changed, the whole disk is copied
+- Backups that share a piece share one copy of it. A full backup copies everything again, so keep periodic full backups on
+- To get a disk without this application, join its pieces on the backup server:
+
+```
+cd job_123/web-flat.vmdk.pieces && cat * > /somewhere/web-flat.vmdk
+```
+
+Copying a backup folder elsewhere copies the shared pieces in full, unless the tool preserves hard links (such as `rsync -H`).
 
 ### VM Assignment
 "Add VMs" on a group adds one or more VMs and queues their first full backup. VMs already in the group are not offered; VMs in another group are marked.
@@ -65,6 +84,10 @@ Create and manage named backup policies:
 Shows all backup jobs with:
 - VM name, backup type, status, size, start time
 - Retry button for failed jobs (re-queues the job as pending)
+
+### Stopping a Job
+- Stopping a backup ends the copy within seconds, removes its snapshot and deletes what was copied. Until that is done the job shows "Stopping..."
+- Stopping a restore while it is overwriting disks leaves the VM powered off and unusable until it is restored again
 
 ### Restore
 Restores the contents of a VM's disks from a successful backup, into the original VM or another VM with matching disks.
@@ -97,7 +120,7 @@ Each target card shows current utilization with a color-coded progress bar. Pass
 Configure VMware vCenter connections:
 - Display name, hostname, port (default 443)
 - Username and password (encrypted at rest)
-- SSL verification toggle
+- Certificate verification, for the connection and for copying disks, optionally with your own CA certificate
 - Active/inactive toggle
 
 ### Alerts & Notifications

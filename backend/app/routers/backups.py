@@ -3,7 +3,7 @@ import json
 import uuid
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from typing import List, Optional
 from app.database import get_db, AsyncSessionLocal
 from app.services.auth import get_current_admin, get_current_user
@@ -47,17 +47,25 @@ async def list_groups(
     return result.scalars().all()
 
 
+async def _save_group(db: AsyncSession, group: BackupGroup) -> BackupGroup:
+    if (group.window_start is None) != (group.window_end is None):
+        raise HTTPException(status_code=422, detail="Set both the start and the end of the backup hours")
+    db.add(group)
+    await db.flush()
+    if group.auto_add:  # new VMs go to one group
+        await db.execute(update(BackupGroup).where(BackupGroup.id != group.id).values(auto_add=False))
+    await db.commit()
+    await db.refresh(group)
+    return group
+
+
 @router.post("/groups", response_model=BackupGroupRead, status_code=status.HTTP_201_CREATED)
 async def create_group(
     data: BackupGroupCreate,
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    group = BackupGroup(**data.model_dump())
-    db.add(group)
-    await db.commit()
-    await db.refresh(group)
-    return group
+    return await _save_group(db, BackupGroup(**data.model_dump()))
 
 
 @router.put("/groups/{group_id}", response_model=BackupGroupRead)
@@ -73,9 +81,23 @@ async def update_group(
         raise HTTPException(status_code=404, detail="Backup group not found")
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(group, field, value)
-    await db.commit()
-    await db.refresh(group)
-    return group
+    return await _save_group(db, group)
+
+
+@router.post("/groups/{group_id}/run")
+async def run_group_backup(
+    group_id: int,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Back up every VM in the group now, except those with a backup waiting or running."""
+    if not await db.get(BackupGroup, group_id):
+        raise HTTPException(status_code=404, detail="Backup group not found")
+    assignments = (await db.execute(
+        select(VMBackupAssignment).where(VMBackupAssignment.group_id == group_id)
+        .order_by(VMBackupAssignment.vm_name))).scalars().all()
+    queued = await backup_service.run_now(db, assignments)
+    return {"queued": queued, "skipped": len(assignments) - queued}
 
 
 @router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -144,6 +166,15 @@ async def run_assignment_backup(
     assignment = result.scalar_one_or_none()
     if not assignment:
         raise HTTPException(status_code=404, detail="Assignment not found")
+    waiting = (await db.execute(select(BackupJob).where(
+        BackupJob.vm_id == assignment.vm_id, BackupJob.vcenter_id == assignment.vcenter_id,
+        BackupJob.group_id == assignment.group_id, BackupJob.status == JobStatus.pending,
+        BackupJob.scheduled.is_(True)).limit(1))).scalar_one_or_none()
+    if waiting:  # start it now instead of adding another
+        waiting.scheduled = False
+        await db.commit()
+        await db.refresh(waiting)
+        return waiting
     request = TriggerBackupRequest(vm_id=assignment.vm_id, group_id=assignment.group_id)
     job = await backup_service.trigger_backup(
         db, request, vm_name=assignment.vm_name, vcenter_id=assignment.vcenter_id
@@ -201,20 +232,17 @@ async def stop_job(
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Mark a pending or running job as failed (cancelled)."""
-    result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
-    job = result.scalar_one_or_none()
+    """
+    Stop a pending or running job. A running job stays running with
+    stop_requested set until its copy has ended and it has cleaned up.
+    """
+    job = await db.get(BackupJob, job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
-    if job.status not in (JobStatus.pending, JobStatus.running):
-        raise HTTPException(status_code=400, detail="Job is not pending or running")
-    from app.models.backup import JobStatus as JS
-    job.status = JS.failed
-    job.error_message = "Cancelled by user"
-    job.progress_message = None
-    from datetime import datetime, timezone
-    job.end_time = datetime.now(timezone.utc)
-    await db.commit()
+    try:
+        await backup_service.stop_job(db, job_id)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     await db.refresh(job)
     return job
 
@@ -230,6 +258,8 @@ async def delete_job(
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    if job.status == JobStatus.running:
+        raise HTTPException(status_code=400, detail="The job is still running. Stop it first.")
     if job_id in await backup_service.backups_being_restored(db):
         raise HTTPException(status_code=400, detail="A restore is using this backup")
     try:

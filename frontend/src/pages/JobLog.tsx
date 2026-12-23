@@ -5,6 +5,7 @@ import { useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import { RefreshCw, AlertCircle, WifiOff, Loader2, OctagonX, Trash2, RotateCcw, Minimize2, HardDriveDownload, Search, X, Download, FolderOpen, File } from 'lucide-react';
 import Toast from '../components/UI/Toast';
+import StopJobModal from '../components/Backups/StopJobModal';
 import RestoreModal from '../components/Backups/RestoreModal';
 import { formatDateTime } from '../utils/format';
 import { useTimezone } from '../context/TimezoneContext';
@@ -117,6 +118,7 @@ export default function JobLog() {
   const [tick, setTick] = useState(0);
   const PAGE_SIZE = 100;
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
+  const [stopConfirm, setStopConfirm] = useState<BackupJob | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<BackupJob | null>(null);
   const [filesBrowse, setFilesBrowse] = useState<{ job: BackupJob; files: BackupFileEntry[] | null } | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
@@ -185,16 +187,6 @@ export default function JobLog() {
     setActionLoading((prev) => ({ ...prev, [id]: action }));
   const clearJobAction = (id: number) =>
     setActionLoading((prev) => { const n = { ...prev }; delete n[id]; return n; });
-
-  const handleStop = async (job: BackupJob) => {
-    setJobAction(job.id, 'stop');
-    try {
-      const res = await api.post<BackupJob>(`/backups/jobs/${job.id}/stop`);
-      setJobs((prev) => prev.map((j) => (j.id === job.id ? res.data : j)));
-    } finally {
-      clearJobAction(job.id);
-    }
-  };
 
   const handleDelete = async (job: BackupJob) => {
     if (!confirm(`Delete job #${job.id} for ${job.vm_name}?`)) return;
@@ -343,6 +335,15 @@ export default function JobLog() {
     <div className="space-y-6">
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
 
+      {stopConfirm && (
+        <StopJobModal
+          job={stopConfirm}
+          vmName={stopConfirm.restore_vm_name ?? stopConfirm.vm_name}
+          onClose={() => setStopConfirm(null)}
+          onStopped={(stopped) => setJobs((prev) => prev.map((j) => (j.id === stopped.id ? stopped : j)))}
+          onError={(message) => setToast({ message, type: 'error' })}
+        />
+      )}
       {restoreConfirm && (
         <RestoreModal
           job={restoreConfirm}
@@ -546,7 +547,7 @@ export default function JobLog() {
                         <td className="px-4 py-3">
                           {(() => {
                             const msgLines = (job.progress_message || '').split('\n');
-                            const mainMsg = msgLines[0];
+                            const mainMsg = job.stop_requested && job.status === 'running' ? 'Stopping...' : msgLines[0];
                             const serverLine = msgLines.find(l => l.startsWith('server:'));
                             const folderLine = msgLines.find(l => l.startsWith('folder:'));
                             const serverVal = serverLine ? serverLine.slice(7) : null;
@@ -641,15 +642,12 @@ export default function JobLog() {
                           <div className="flex items-center gap-1 justify-end">
                             {isAdmin && isActive && (
                               <button
-                                onClick={() => handleStop(job)}
-                                disabled={!!busy}
+                                onClick={() => setStopConfirm(job)}
+                                disabled={!!busy || job.stop_requested}
                                 title="Stop job"
                                 className="p-1.5 rounded text-red-500 hover:text-red-400 hover:bg-red-900/20 transition-colors disabled:opacity-40"
                               >
-                                {busy === 'stop'
-                                  ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  : <OctagonX className="w-3.5 h-3.5" />
-                                }
+                                <OctagonX className="w-3.5 h-3.5" />
                               </button>
                             )}
                             {job.status === 'failed' && (isAdmin || job.type !== 'restore') && (

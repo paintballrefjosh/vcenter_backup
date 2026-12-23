@@ -27,6 +27,7 @@ export interface VCenterServer {
   port: number;
   username: string;
   ssl_verify: boolean;
+  ca_certificate: string | null;
   is_active: boolean;
   last_connected: string | null;
   created_at: string;
@@ -39,6 +40,7 @@ export interface VCenterCreate {
   username: string;
   password: string;
   ssl_verify: boolean;
+  ca_certificate: string | null;
   is_active: boolean;
 }
 
@@ -77,6 +79,9 @@ export interface BackupGroup {
   full_freq_days: number;
   auto_retry: boolean;
   use_cbt: boolean;
+  window_start: number | null;
+  window_end: number | null;
+  auto_add: boolean;
   created_at: string;
 }
 
@@ -91,6 +96,9 @@ export interface BackupGroupCreate {
   full_freq_days: number;
   auto_retry: boolean;
   use_cbt: boolean;
+  window_start: number | null;
+  window_end: number | null;
+  auto_add: boolean;
 }
 
 export interface BackupJob {
@@ -116,6 +124,7 @@ export interface BackupJob {
   restore_vm_name: string | null;
   restore_datastore: string | null;
   restore_power_on: boolean;
+  stop_requested: boolean;
   created_at: string;
 }
 
@@ -231,6 +240,8 @@ export interface VMHealth {
     size_bytes: number;
     total_size_bytes: number;
     error_message: string | null;
+    stop_requested: boolean;
+    waiting_for_hours: boolean;
   } | null;
 }
 

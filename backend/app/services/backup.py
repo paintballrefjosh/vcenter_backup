@@ -79,14 +79,30 @@ def _compact_file_sync(filepath: str) -> int:
         return 0
 
 
+class JobCancelled(Exception):
+    """The job was stopped while it was running."""
+
+
+CANCELLED_MESSAGE = "Cancelled by user"
+PARTIAL_RESTORE_MESSAGE = (
+    "The VM's disks are only partly restored. It has been left powered "
+    "off: do not start it. Retry this restore to finish.")
+
+
 class ProgressTracker:
     """Thread-safe-enough byte counter shared between executor threads and the async loop."""
-    __slots__ = ("bytes_done", "total_bytes", "linked_bytes")
+    __slots__ = ("bytes_done", "total_bytes", "linked_bytes", "should_stop")
 
-    def __init__(self, total_bytes: int = 0):
+    def __init__(self, total_bytes: int = 0, should_stop=lambda: False):
+        self.should_stop = should_stop
         self.bytes_done: int = 0
         self.total_bytes: int = total_bytes
         self.linked_bytes: int = 0  # reused from the previous backup, not copied
+
+    def check(self) -> None:
+        """Called by the copy for every block, so that Stop ends it quickly."""
+        if self.should_stop():
+            raise JobCancelled()
 
 
 # ── pyVmomi synchronous helpers (called via run_in_executor) ──────────────────
@@ -281,10 +297,6 @@ def _find_datacenter_name(content, vm) -> str:
 
 # ── BackupService ─────────────────────────────────────────────────────────────
 
-class JobCancelled(Exception):
-    """The job's status was changed (e.g. by Stop) while it was running."""
-
-
 async def _poll_backup_progress(job_id: int, tracker: ProgressTracker) -> None:
     """
     Save progress every 3 seconds until cancelled. Uses its own sessions: the
@@ -343,6 +355,50 @@ class BackupService:
         self._busy_vms: dict[tuple, int] = {}
         # Running restore job → the backup it reads from.
         self._restore_sources: dict[int, int] = {}
+        # Active jobs the user wants to end. Read by the threads that copy.
+        self._stopping: set[int] = set()
+
+    async def stop_job(self, db: AsyncSession, job_id: int) -> None:
+        """
+        End a job. One that is being worked on is only asked to: it stays
+        "running" until its copy has ended and it has cleaned up after itself.
+        Raises ValueError if the job isn't pending or running.
+        """
+        cancelled = dict(status=JobStatus.failed, error_message=CANCELLED_MESSAGE,
+                         progress_message=None, end_time=datetime.now(timezone.utc))
+        # Conditional, because the job may start or finish at this very moment
+        result = await db.execute(
+            update(BackupJob).where(BackupJob.id == job_id, BackupJob.status == JobStatus.pending)
+            .values(**cancelled))
+        if not result.rowcount:
+            active = job_id in self._active_jobs
+            if active:
+                self._stopping.add(job_id)
+            result = await db.execute(
+                update(BackupJob).where(BackupJob.id == job_id, BackupJob.status == JobStatus.running)
+                .values(**(dict(stop_requested=True) if active else cancelled)))
+        await db.commit()
+        if not result.rowcount:
+            raise ValueError("Job is not pending or running")
+
+    async def _start(self, db: AsyncSession, job_id: int, message: str) -> Optional[BackupJob]:
+        """Mark a pending job as running. None if it was stopped or isn't there."""
+        result = await db.execute(
+            update(BackupJob).where(BackupJob.id == job_id, BackupJob.status == JobStatus.pending)
+            .values(status=JobStatus.running, start_time=datetime.now(timezone.utc),
+                    progress_message=message, stop_requested=False))
+        await db.commit()
+        if not result.rowcount:
+            return None
+        return await db.get(BackupJob, job_id, populate_existing=True)
+
+    async def _end_cancelled(self, db: AsyncSession, job_id: int, note: Optional[str]) -> None:
+        message = CANCELLED_MESSAGE + (f" | {note}" if note else "")
+        await db.execute(
+            update(BackupJob).where(BackupJob.id == job_id, BackupJob.status == JobStatus.running)
+            .values(status=JobStatus.failed, error_message=message[:1024], progress_message=None,
+                    speed_samples=None, end_time=datetime.now(timezone.utc)))
+        await db.commit()
 
     def _claim_vm(self, vcenter_id: int, vm, job_id: int) -> None:
         owner = self._busy_vms.setdefault((vcenter_id, str(vm._moId)), job_id)
@@ -359,6 +415,7 @@ class BackupService:
             await run()
         finally:
             self._active_jobs.discard(job_id)
+            self._stopping.discard(job_id)
             self._restore_sources.pop(job_id, None)
             for key in [k for k, owner in self._busy_vms.items() if owner == job_id]:
                 del self._busy_vms[key]
@@ -464,7 +521,9 @@ class BackupService:
         )
 
     async def _progress(self, db: AsyncSession, job: BackupJob, msg: str) -> None:
-        """Update job progress message and commit."""
+        """Update job progress message and commit. Ends the job if it was stopped."""
+        if job.id in self._stopping:
+            raise JobCancelled()
         job.progress_message = msg
         await db.commit()
 
@@ -472,20 +531,13 @@ class BackupService:
         await self._run_exclusive(job_id, lambda: self._execute_job(db, job_id))
 
     async def _execute_job(self, db: AsyncSession, job_id: int) -> None:
-        from app.services.vcenter import vcenter_service
+        from app.services.vcenter import ssl_context, vcenter_service
 
         # 1. Load job; skip if not found or not pending
-        result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
-        job = result.scalar_one_or_none()
-        if not job or job.status != JobStatus.pending:
-            return
-
         # 2. Mark as running
-        job.status = JobStatus.running
-        job.start_time = datetime.now(timezone.utc)
-        job.progress_message = "Starting..."
-        await db.commit()
-        await db.refresh(job)
+        job = await self._start(db, job_id, "Starting...")
+        if not job:
+            return
 
         if not PYVMOMI_AVAILABLE:
             job.status = JobStatus.failed
@@ -592,18 +644,20 @@ class BackupService:
                 src = transfer.DatastoreSource(
                     f"https://{si._stub.host.split(':')[0]}", si._stub.cookie,
                     _find_datacenter_name(si.RetrieveContent(), vm),
+                    ssl_context(server.ssl_verify, server.ca_certificate),
                 )
                 total = sum(src.size(f.vmware_path) or f.size for f in files)
                 return ref, vm_disks, files, src, total
 
             snapshot_ref, disks, plan, source, total_expected = (
                 await loop.run_in_executor(None, _prepare))
-            tracker = ProgressTracker(total_bytes=total_expected)
+            tracker = ProgressTracker(
+                total_bytes=total_expected, should_stop=lambda: job_id in self._stopping)
             job.total_size_bytes = total_expected
             await db.commit()
 
-            # 11. An incremental may reuse disks from the previous backup, but
-            #     only where CBT proves them unchanged. Fulls copy everything.
+            # 11. An incremental may reuse data from the previous backup, but
+            #     only where CBT proves it unchanged. Fulls copy everything.
             prev_job = None
             prev_record = None
             if group.use_cbt and job.type == JobType.incremental:
@@ -632,11 +686,14 @@ class BackupService:
                 f"folder:{location}"
             )
 
+            group_uses_cbt = bool(group.use_cbt)
+
             def _copy() -> int:
                 dest = open_destination()
                 try:
                     return transfer.run_backup(
-                        source, dest, vm, snapshot_ref, disks, plan, tracker, prev_record)
+                        source, dest, vm, snapshot_ref, disks, plan, tracker, prev_record,
+                        pieces=group_uses_cbt)
                 finally:
                     dest.close()
 
@@ -658,8 +715,9 @@ class BackupService:
             snapshot_error = await self._remove_job_snapshot(server, vm, vm_id, snapshot_name)
             snapshot_exists = False
 
-            # Compare with the last backup that copied every disk
-            usual = None
+            # Compare with the last backup that copied every disk. A backup that
+            # reused data says nothing about the size of the whole.
+            size_warning = None
             if not tracker.linked_bytes:
                 usual = (await db.execute(
                     select(BackupJob.size_bytes).where(
@@ -669,13 +727,12 @@ class BackupService:
                         BackupJob.type == JobType.full,
                     ).order_by(BackupJob.end_time.desc()).limit(1)
                 )).scalar_one_or_none()
-            size_warning = _size_warning(
-                tracker.bytes_done - tracker.linked_bytes, size_bytes, usual)
+                size_warning = _size_warning(tracker.bytes_done, size_bytes, usual)
             warning = " | ".join(w for w in (size_warning, snapshot_error) if w)
 
             # 14. Mark success, unless the job was stopped in the meantime
             await db.refresh(job)
-            if job.status != JobStatus.running:
+            if job.status != JobStatus.running or job_id in self._stopping:
                 raise JobCancelled()
             job.status = JobStatus.success
             job.end_time = datetime.now(timezone.utc)
@@ -691,6 +748,7 @@ class BackupService:
         except Exception as e:
             cancelled = isinstance(e, JobCancelled)
             error = str(e) or type(e).__name__
+            snapshot_error = None
 
             # Never leave our snapshot behind: it grows until the datastore is
             # full and makes later backups see old disks.
@@ -708,7 +766,8 @@ class BackupService:
                     except Exception as del_err:
                         print(f"Could not delete partial files of job {job_id}: {del_err}")
                 if cancelled:
-                    return  # status already set by whoever stopped the job
+                    await self._end_cancelled(db, job_id, snapshot_error)
+                    return
 
                 result2 = await db.execute(
                     select(BackupJob).where(BackupJob.id == job_id)
@@ -739,6 +798,7 @@ class BackupService:
                             vm_id=job.vm_id,
                             vcenter_id=job.vcenter_id,
                             status=JobStatus.pending,
+                            scheduled=job.scheduled,
                             type=job.type,
                             retry_count=1,
                         ))
@@ -775,6 +835,33 @@ class BackupService:
         await db.commit()
         await db.refresh(job)
         return job
+
+    async def run_now(self, db: AsyncSession, assignments: List[VMBackupAssignment]) -> int:
+        """
+        Back up these VMs, regardless of backup hours. Copies only changes where
+        there's a backup to build on. Leaves out VMs that already have a job
+        waiting or running. Returns how many were queued.
+        """
+        queued = 0
+        for a in assignments:
+            of_vm = (BackupJob.vm_id == a.vm_id, BackupJob.vcenter_id == a.vcenter_id)
+            active = (await db.execute(select(BackupJob).where(
+                *of_vm, BackupJob.status.in_([JobStatus.pending, JobStatus.running])))).scalars().all()
+            waiting = [j for j in active if j.status == JobStatus.pending and j.scheduled]
+            for job in waiting:
+                job.scheduled = False  # no longer waits for the backup hours
+            queued += bool(waiting)
+            if active:
+                continue
+            good = (await db.execute(select(BackupJob.id).where(
+                *of_vm, BackupJob.group_id == a.group_id, BackupJob.type != JobType.restore,
+                BackupJob.status == JobStatus.success, BackupJob.verified.is_(True)).limit(1))).first()
+            db.add(BackupJob(
+                group_id=a.group_id, vm_name=a.vm_name, vm_id=a.vm_id, vcenter_id=a.vcenter_id,
+                status=JobStatus.pending, type=JobType.incremental if good else JobType.full))
+            queued += 1
+        await db.commit()
+        return queued
 
     async def get_job_files(self, db: AsyncSession, job_id: int) -> List[dict]:
         """List files stored in a completed job's backup directory."""
@@ -878,8 +965,11 @@ class BackupService:
         # job would delete a good backup.
         if job.status != JobStatus.failed:
             raise ValueError("Only failed jobs can be retried")
+        if job_id in self._active_jobs:
+            raise ValueError("This job is still ending. Try again in a moment.")
         job.status = JobStatus.pending
         job.error_message = None
+        job.scheduled = False  # asked for by hand, so it needn't wait for backup hours
         job.start_time = None
         job.end_time = None
         await db.commit()
@@ -1079,24 +1169,19 @@ class BackupService:
         Overwrite a VM's disks with those of a backup. Everything that can be
         checked is checked before the VM is touched.
         """
-        from app.services.vcenter import vcenter_service
+        from app.services.vcenter import ssl_context, vcenter_service
 
-        result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
-        job = result.scalar_one_or_none()
-        if not job or job.status != JobStatus.pending:
+        job = await self._start(db, job_id, "Checking backup and VM...")
+        if not job:
             return
-
-        job.status = JobStatus.running
-        job.start_time = datetime.now(timezone.utc)
-        job.progress_message = "Checking backup and VM..."
-        await db.commit()
 
         async def _stop_if_cancelled():
             await db.refresh(job)
-            if job.status != JobStatus.running:
+            if job.status != JobStatus.running or job_id in self._stopping:
                 raise JobCancelled()
 
         vm_label = job.restore_vm_name or job.vm_name
+        powered_off = False
         overwriting = False
         loop = asyncio.get_event_loop()
         try:
@@ -1154,17 +1239,20 @@ class BackupService:
                 src = transfer.DatastoreSource(
                     f"https://{si._stub.host.split(':')[0]}", si._stub.cookie,
                     _find_datacenter_name(si.RetrieveContent(), vm),
+                    ssl_context(server.ssl_verify, server.ca_certificate),
                 )
                 return items, src, [vm.summary.config.uuid, str(vm._moId)]
 
             items, source, vm_ids = await loop.run_in_executor(None, _check)
-            tracker = ProgressTracker(total_bytes=sum(i.size for i in items))
+            tracker = ProgressTracker(
+                total_bytes=sum(i.size for i in items), should_stop=lambda: job_id in self._stopping)
             job.total_size_bytes = tracker.total_bytes
             await db.commit()  # the refresh below would discard it
             await _stop_if_cancelled()
 
             # ── Point of no return ──
             await self._progress(db, job, "Powering off VM...")
+            powered_off = True
             await loop.run_in_executor(None, lambda: _power_off_vm(vm))
 
             # A restore overwrites disks behind CBT's back, so change IDs recorded
@@ -1196,7 +1284,8 @@ class BackupService:
                 await asyncio.gather(*helpers, return_exceptions=True)
             overwriting = False
 
-            await _stop_if_cancelled()
+            # Too late to stop: the disks are complete
+            await db.refresh(job)
             job.status = JobStatus.success
             job.end_time = datetime.now(timezone.utc)
             job.size_bytes = uploaded
@@ -1207,7 +1296,7 @@ class BackupService:
 
             # Only after success is saved: if the app restarted in between, an
             # unfinished job would run again and overwrite the running VM.
-            if job.restore_power_on:
+            if job.restore_power_on and job_id not in self._stopping:
                 try:
                     await loop.run_in_executor(None, lambda: _power_on_vm(vm))
                 except Exception as e:
@@ -1218,12 +1307,16 @@ class BackupService:
                     await db.commit()
 
         except JobCancelled:
-            return  # status already set by whoever stopped the job
+            await db.rollback()
+            await self._end_cancelled(
+                db, job_id,
+                PARTIAL_RESTORE_MESSAGE if overwriting
+                else "The VM was powered off, but its disks were not changed." if powered_off
+                else "The VM was not changed.")
         except Exception as e:
             error = (str(e) or type(e).__name__)[:800]
             if overwriting:
-                error += (" | The VM's disks are only partly restored. It has been left powered "
-                          "off: do not start it. Retry this restore to finish.")
+                error += f" | {PARTIAL_RESTORE_MESSAGE}"
             try:
                 await db.rollback()
                 await db.execute(

@@ -8,6 +8,7 @@ from sqlalchemy import select
 from app.database import get_db, AsyncSessionLocal
 from app.services.auth import get_current_user
 from app.services.backup import backup_service
+from app.services.schedule import closed_hours, get_timezone, may_start
 from app.services.vcenter import vcenter_service
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager
@@ -47,7 +48,7 @@ async def get_storage(
 
 
 @router.get("/timezone")
-async def get_timezone(
+async def read_timezone(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -73,6 +74,7 @@ async def vm_health(
             groups[g.id] = g
 
     now = datetime.now(timezone.utc)
+    tz = await get_timezone(db)
     health = []
     for assignment in assignments:
         group = groups.get(assignment.group_id)
@@ -112,7 +114,7 @@ async def vm_health(
                 end_time = end_time.replace(tzinfo=timezone.utc)
             last_backup_time = end_time.isoformat()
             hours_since = (now - end_time).total_seconds() / 3600
-            is_overdue = hours_since > freq_hours * 1.5
+            is_overdue = hours_since > freq_hours * 1.5 + (closed_hours(group) if group else 0)
         else:
             is_overdue = True
 
@@ -133,6 +135,9 @@ async def vm_health(
                 "size_bytes": latest.size_bytes or 0,
                 "total_size_bytes": latest.total_size_bytes or 0,
                 "error_message": latest.error_message,
+                "stop_requested": latest.stop_requested,
+                "waiting_for_hours": (latest.status == JobStatus.pending and latest.scheduled
+                                      and not may_start(group, now, tz)),
             } if latest else None,
         })
 

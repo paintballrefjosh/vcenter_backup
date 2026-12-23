@@ -211,7 +211,7 @@ All configuration is via environment variables in `.env`:
 | `DB_ROOT_PASSWORD` | `changeme_root` | MariaDB root password |
 | `SECRET_KEY` | *(required)* | JWT signing key |
 | `ALGORITHM` | `HS256` | JWT algorithm |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | JWT token lifetime |
+| `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | JWT token lifetime. 0 means the default, not "never" |
 | `VCENTER_POLL_INTERVAL` | `30` | Seconds between vCenter polls |
 | `WS_HEARTBEAT_INTERVAL` | `15` | Seconds between WebSocket broadcasts |
 | `CORS_ORIGINS` | `http://localhost` | Comma-separated allowed origins |
@@ -241,7 +241,10 @@ docker compose logs backend | grep -i "error\|connect"
   ```bash
   docker compose exec backend python -c "import socket; socket.connect_ex(('vcenter.example.com', 443))"
   ```
-- If using self-signed certificates, set `ssl_verify: false` in the vCenter server config
+- "The certificate of ... was not accepted" means "Verify certificate" is on and the check failed:
+  - *unable to get local issuer certificate* or *self-signed certificate*: vCenter uses its own CA. Open `https://<vcenter>/`, choose "Download trusted root CA certificates", and paste the `.0` file from the `lin` folder into "CA certificate"
+  - *certificate has expired*: renew it in the vSphere Client under Administration > Certificates
+  - *Hostname mismatch*: use the name the certificate was issued for
 
 ### Reset admin password
 

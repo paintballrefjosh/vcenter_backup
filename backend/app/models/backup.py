@@ -31,6 +31,12 @@ class BackupGroup(Base):
     full_freq_days = Column(Integer, default=7, nullable=False)
     auto_retry = Column(Boolean, default=False, nullable=False)
     use_cbt = Column(Boolean, default=False, nullable=False)
+    # Hours of the day (0-23, display timezone) in which scheduled backups may
+    # start. Both or neither are set.
+    window_start = Column(Integer, nullable=True)
+    window_end = Column(Integer, nullable=True)
+    # New VMs are added to this group. At most one group has this on.
+    auto_add = Column(Boolean, default=False, server_default="0", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
@@ -69,6 +75,9 @@ class BackupJob(Base):
     verified = Column(Boolean, default=False, server_default="0", nullable=False)
     restore_vm_name = Column(String(255), nullable=True)
     restore_datastore = Column(String(255), nullable=True)
+    # Created by the schedule, so it only starts in its group's backup hours
+    scheduled = Column(Boolean, default=False, server_default="0", nullable=False)
+    stop_requested = Column(Boolean, default=False, server_default="0", nullable=False)
     restore_power_on = Column(Boolean, default=False, server_default="0", nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -82,3 +91,11 @@ class VMBackupAssignment(Base):
     vcenter_id = Column(Integer, ForeignKey("vcenter_servers.id", ondelete="CASCADE"), nullable=False)
     group_id = Column(Integer, ForeignKey("backup_groups.id", ondelete="CASCADE"), nullable=False)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class KnownVM(Base):
+    """A VM seen in vCenter before, to tell which ones are new."""
+    __tablename__ = "known_vms"
+
+    vcenter_id = Column(Integer, ForeignKey("vcenter_servers.id", ondelete="CASCADE"), primary_key=True)
+    vm_id = Column(String(255), primary_key=True)

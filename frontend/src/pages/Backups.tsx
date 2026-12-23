@@ -5,8 +5,9 @@ import {
 import api, { apiError } from '../services/api';
 import { useAuth } from '../hooks/useAuth';
 import { formatBytes, formatDistanceToNow } from '../utils/format';
-import BackupGroupForm from '../components/Backups/BackupGroupForm';
+import BackupGroupForm, { hourLabel } from '../components/Backups/BackupGroupForm';
 import AddVMsModal, { isSystemVM, vmKey } from '../components/Backups/AddVMsModal';
+import StopJobModal from '../components/Backups/StopJobModal';
 import RestoreModal from '../components/Backups/RestoreModal';
 import VMBackups from '../components/Backups/VMBackups';
 import EditAssignmentModal from '../components/Backups/EditAssignmentModal';
@@ -14,7 +15,7 @@ import ConfirmDeleteModal from '../components/UI/ConfirmDeleteModal';
 import Toast from '../components/UI/Toast';
 import {
   AlertTriangle, Archive, ArrowRightLeft, CheckCircle2, ChevronRight, Clock, Loader2,
-  Pencil, Play, Plus, Search, ShieldOff, Trash2, XCircle,
+  OctagonX, Pencil, Play, Plus, Search, ShieldOff, Trash2, XCircle,
 } from 'lucide-react';
 
 const POLL_MS = 10_000;
@@ -39,10 +40,11 @@ function describe(health: VMHealth | undefined, missing: boolean): Pick<Row, 'st
   const job = health?.latest_job;
   const last = health?.last_backup_time ? `Last good backup ${formatDistanceToNow(health.last_backup_time)}` : 'No good backup yet';
   if (job?.status === 'running') {
+    if (job.stop_requested) return { state: 'running', text: 'Stopping' };
     const percent = job.total_size_bytes > 0 ? Math.min(100, Math.floor((job.size_bytes / job.total_size_bytes) * 100)) : null;
     return { state: 'running', text: percent === null ? 'Backing up' : `Backing up, ${percent}%` };
   }
-  if (job?.status === 'pending') return { state: 'pending', text: 'Waiting to start' };
+  if (job?.status === 'pending') return { state: 'pending', text: job.waiting_for_hours ? 'Waiting for backup hours' : 'Waiting to start' };
   if (missing) return { state: 'failed', text: `Not found in vCenter · ${last}` };
   if (job?.status === 'failed') return { state: 'failed', text: `Last attempt failed · ${last}`, detail: job.error_message ?? undefined };
   if (!health) return { state: 'pending', text: '' };
@@ -85,6 +87,9 @@ function schedule(group: BackupGroup): string {
   const every = group.incremental_freq_hours;
   const parts = [every % 24 === 0 ? (every === 24 ? 'Daily' : `Every ${every / 24} days`) : `Every ${every}h`];
   if (group.full_backup_enabled) parts.push(`full every ${plural(group.full_freq_days, 'day')}`);
+  if (group.window_start !== null && group.window_end !== null && group.window_start !== group.window_end) {
+    parts.push(`${hourLabel(group.window_start)} to ${hourLabel(group.window_end)}`);
+  }
   parts.push(`keeps ${group.max_backups} for ${plural(group.retention_days, 'day')}`);
   return parts.join(', ');
 }
@@ -116,6 +121,8 @@ export default function Backups() {
   const [backupsVersion, setBackupsVersion] = useState(0);
 
   // Dialogs
+  const [runningGroup, setRunningGroup] = useState<BackupGroup | null>(null);
+  const [stopping, setStopping] = useState<Row | null>(null);
   const [restoring, setRestoring] = useState<BackupJob | null>(null);
   const [adding, setAdding] = useState<{ group: BackupGroup | null; vm?: VMInfo } | null>(null);
   const [groupForm, setGroupForm] = useState<{ group: BackupGroup | null } | null>(null);
@@ -246,6 +253,18 @@ export default function Backups() {
     }
   };
 
+  const runGroup = async (group: BackupGroup) => {
+    setRunningGroup(null);
+    try {
+      const { queued, skipped } = (await api.post<{ queued: number; skipped: number }>(`/backups/groups/${group.id}/run`)).data;
+      const already = skipped ? `, ${skipped} already waiting or running` : '';
+      setToast({ message: `${plural(queued, 'backup')} queued${already}`, type: 'success' });
+      refreshHealth();
+    } catch (err) {
+      setToast({ message: apiError(err, 'Failed to queue the backups'), type: 'error' });
+    }
+  };
+
   const move = async (assignmentId: number, groupId: number) => {
     const res = await api.put<VMBackupAssignment>(`/backups/assignments/${assignmentId}`, { group_id: groupId });
     setAssignments((prev) => prev.map((a) => (a.id === assignmentId ? res.data : a)));
@@ -260,7 +279,11 @@ export default function Backups() {
       const res = existing
         ? await api.put<BackupGroup>(`/backups/groups/${existing.id}`, data)
         : await api.post<BackupGroup>('/backups/groups', data);
-      setGroups((prev) => (existing ? prev.map((g) => (g.id === existing.id ? res.data : g)) : [...prev, res.data]));
+      setGroups((prev) => {
+        // Only one group takes new VMs
+        const others = res.data.auto_add ? prev.map((g) => ({ ...g, auto_add: false })) : prev;
+        return existing ? others.map((g) => (g.id === existing.id ? res.data : g)) : [...others, res.data];
+      });
     } catch (err) {
       throw new Error(apiError(err, 'Failed to save the group'));
     }
@@ -301,6 +324,26 @@ export default function Backups() {
           loadingVMs={loadingVMs}
           onClose={() => setAdding(null)}
           onSubmit={addVMs}
+        />
+      )}
+      {runningGroup && (
+        <ConfirmDeleteModal
+          title="Back Up Group"
+          message={`Back up every VM in "${runningGroup.name}" now? VMs that are already waiting or running are left out.`}
+          onConfirm={() => runGroup(runningGroup)}
+          onCancel={() => setRunningGroup(null)}
+          loading={false}
+          confirmLabel="Back Up"
+          danger={false}
+        />
+      )}
+      {stopping?.health?.latest_job && (
+        <StopJobModal
+          job={stopping.health.latest_job}
+          vmName={stopping.assignment.vm_name}
+          onClose={() => setStopping(null)}
+          onStopped={refreshHealth}
+          onError={(message) => setToast({ message, type: 'error' })}
         />
       )}
       {restoring && (
@@ -427,6 +470,7 @@ export default function Backups() {
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <span className="text-sm font-semibold text-white truncate">{group.name}</span>
                         <span className="text-xs text-gray-400">{plural(rows.length, 'VM')}</span>
+                        {group.auto_add && <span className="text-xs text-gray-400">takes new VMs</span>}
                         {running > 0 && <span className="text-xs text-blue-400">{running} running</span>}
                         {bad > 0 && <span className="text-xs text-amber-400">{bad} need{bad === 1 ? 's' : ''} attention</span>}
                       </div>
@@ -438,6 +482,14 @@ export default function Backups() {
                   </button>
                   {isAdmin && (
                     <div className="flex items-center gap-1 shrink-0">
+                      {rows.length > 0 && (
+                        <button
+                          onClick={() => setRunningGroup(group)}
+                          className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-gray-300 bg-gray-800 hover:bg-gray-700 rounded-lg transition-colors"
+                        >
+                          <Play className="w-3.5 h-3.5" /> Back up all
+                        </button>
+                      )}
                       <button
                         onClick={() => setAdding({ group })}
                         className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-gray-300 bg-gray-800 hover:bg-gray-700 rounded-lg transition-colors"
@@ -457,7 +509,10 @@ export default function Backups() {
                 {open && (
                   <ul className="border-t border-gray-800 pl-6 pr-2 py-1">
                     {shown.length === 0 && <li className="py-3 pl-4 text-sm text-gray-500">No VMs in this group yet.</li>}
-                    {shown.map(({ assignment, health: h, state, text, detail }) => (
+                    {shown.map((row) => {
+                      const { assignment, health: h, state, text, detail } = row;
+                      const active = h?.latest_job?.status === 'running' || h?.latest_job?.status === 'pending';
+                      return (
                       <li key={assignment.id}>
                         <div className={ROW}>
                           <button
@@ -479,11 +534,16 @@ export default function Backups() {
                           >
                             {text}
                             {state === 'ok' && !!h?.last_backup_bytes && (
-                              <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)}</span>
+                              <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)} copied</span>
                             )}
                           </div>
                           <div className="flex gap-1 shrink-0">
-                            {state !== 'running' && h?.latest_job?.status !== 'pending' && (
+                            {isAdmin && active && !h?.latest_job?.stop_requested && (
+                              <IconButton label={`Stop the backup of ${assignment.vm_name}`} onClick={() => setStopping(row)} hover="hover:text-red-400">
+                                <OctagonX className="w-3.5 h-3.5" />
+                              </IconButton>
+                            )}
+                            {(!active || h?.latest_job?.waiting_for_hours) && (
                               <IconButton label={`Back up ${assignment.vm_name} now`} onClick={() => runNow(assignment)} hover="hover:text-green-400">
                                 <Play className="w-3.5 h-3.5" />
                               </IconButton>
@@ -511,7 +571,8 @@ export default function Backups() {
                           </div>
                         )}
                       </li>
-                    ))}
+                      );
+                    })}
                   </ul>
                 )}
               </section>
