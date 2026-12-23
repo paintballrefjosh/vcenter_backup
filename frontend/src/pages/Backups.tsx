@@ -20,6 +20,10 @@ const POLL_MS = 10_000;
 const COLLAPSED_KEY = 'backups-collapsed';
 const UNPROTECTED = 'unprotected';
 
+// Shows which row the buttons act on, for the mouse and the keyboard
+const HIGHLIGHT = 'transition-colors hover:bg-gray-800/70 focus-within:bg-gray-800/70';
+const ROW = `flex items-center gap-3 py-2 pl-4 pr-2 border-l border-gray-800 hover:border-primary-500 focus-within:border-primary-500 rounded-r-lg ${HIGHLIGHT}`;
+
 type State = 'ok' | 'warning' | 'failed' | 'running' | 'pending';
 
 interface Row {
@@ -66,7 +70,7 @@ function IconButton({ label, onClick, hover, children }: {
       onClick={onClick}
       title={label}
       aria-label={label}
-      className={`p-1.5 text-gray-500 ${hover} hover:bg-gray-800 rounded transition-colors`}
+      className={`p-1.5 text-gray-500 ${hover} hover:bg-gray-700 rounded transition-colors`}
     >
       {children}
     </button>
@@ -391,7 +395,7 @@ export default function Backups() {
             const target = targets.find((t) => t.id === group.target_id);
             return (
               <section key={group.id} className="card !p-0">
-                <div className="flex items-center gap-2 px-4 py-3">
+                <div className={`flex items-center gap-2 px-4 py-3 rounded-t-xl ${open ? '' : 'rounded-b-xl'} ${HIGHLIGHT}`}>
                   <button
                     onClick={() => toggle(String(group.id))}
                     aria-expanded={open}
@@ -430,10 +434,10 @@ export default function Backups() {
                 </div>
 
                 {open && (
-                  <ul className="border-t border-gray-800 pl-6 pr-4 py-1">
+                  <ul className="border-t border-gray-800 pl-6 pr-2 py-1">
                     {shown.length === 0 && <li className="py-3 pl-4 text-sm text-gray-500">No VMs in this group yet.</li>}
                     {shown.map(({ assignment, health: h, state, text, detail }) => (
-                      <li key={assignment.id} className="flex items-center gap-3 py-2 pl-4 border-l border-gray-800">
+                      <li key={assignment.id} className={ROW}>
                         <StateIcon state={state} />
                         <div className="min-w-0 flex-1">
                           <Link
@@ -484,7 +488,7 @@ export default function Backups() {
               <button
                 onClick={() => toggle(UNPROTECTED)}
                 aria-expanded={isOpen(UNPROTECTED)}
-                className="flex items-center gap-3 w-full px-4 py-3 text-left"
+                className={`flex items-center gap-3 w-full px-4 py-3 text-left rounded-t-xl ${isOpen(UNPROTECTED) ? '' : 'rounded-b-xl'} ${HIGHLIGHT}`}
               >
                 {chevron(isOpen(UNPROTECTED))}
                 <ShieldOff className="w-4 h-4 text-gray-400 shrink-0" />
@@ -492,9 +496,9 @@ export default function Backups() {
                 <span className="text-xs text-gray-400">{plural(unprotected.length, 'VM')} in no group</span>
               </button>
               {isOpen(UNPROTECTED) && (
-                <ul className="border-t border-gray-800 pl-6 pr-4 py-1">
+                <ul className="border-t border-gray-800 pl-6 pr-2 py-1">
                   {visibleUnprotected.map((vm) => (
-                    <li key={vmKey(vm)} className="flex items-center gap-3 py-2 pl-4 border-l border-gray-800">
+                    <li key={vmKey(vm)} className={ROW}>
                       <span className="text-sm text-gray-300 flex-1 min-w-0 break-words">{vm.name}</span>
                       {vm.power_state !== 'poweredOn' && <span className="text-xs text-gray-500">powered off</span>}
                       {isAdmin && groups.length > 0 && (
