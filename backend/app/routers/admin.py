@@ -17,6 +17,7 @@ from app.schemas.settings import (
     BrowseRequest, BrowseEntry, BrowseResult,
 )
 from app.schemas.vcenter import VCenterCreate, VCenterUpdate, VCenterRead
+from app.services.vcenter import check_certificate, vcenter_service
 from app.models.user import User
 
 
@@ -374,12 +375,23 @@ async def list_vcenter_servers(
     return result.scalars().all()
 
 
+async def _check_certificate(host: str, port: int, ca_certificate: Optional[str]) -> None:
+    """Refuse settings with which every connection, and so every backup, would fail."""
+    try:
+        await asyncio.get_running_loop().run_in_executor(
+            None, check_certificate, host, port, ca_certificate)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @router.post("/vcenter-servers", response_model=VCenterRead, status_code=status.HTTP_201_CREATED)
 async def create_vcenter_server(
     data: VCenterCreate,
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    if data.ssl_verify:
+        await _check_certificate(data.host, data.port, data.ca_certificate)
     server_data = data.model_dump()
     server_data["password"] = encrypt_value(server_data["password"])
     server = VCenterServer(**server_data)
@@ -405,10 +417,15 @@ async def update_vcenter_server(
         update_data["password"] = encrypt_value(update_data["password"])
     else:
         update_data.pop("password", None)  # blank → keep existing
+    new = {f: update_data.get(f, getattr(server, f))
+           for f in ("host", "port", "ca_certificate", "ssl_verify")}
+    if new.pop("ssl_verify") and update_data.get("is_active", server.is_active):
+        await _check_certificate(**new)
     for field, value in update_data.items():
         setattr(server, field, value)
     await db.commit()
     await db.refresh(server)
+    vcenter_service.forget(server.id)
     return server
 
 

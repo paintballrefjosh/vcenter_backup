@@ -241,7 +241,10 @@ docker compose logs backend | grep -i "error\|connect"
   ```bash
   docker compose exec backend python -c "import socket; socket.connect_ex(('vcenter.example.com', 443))"
   ```
-- If using self-signed certificates, set `ssl_verify: false` in the vCenter server config
+- "The certificate of ... was not accepted" means "Verify certificate" is on and the check failed:
+  - *unable to get local issuer certificate* or *self-signed certificate*: vCenter uses its own CA. Open `https://<vcenter>/`, choose "Download trusted root CA certificates", and paste the `.0` file from the `lin` folder into "CA certificate"
+  - *certificate has expired*: renew it in the vSphere Client under Administration > Certificates
+  - *Hostname mismatch*: use the name the certificate was issued for
 
 ### Reset admin password
 

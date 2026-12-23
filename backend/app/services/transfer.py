@@ -212,13 +212,11 @@ def previous_change_id(record, disk: DiskInfo) -> Optional[str]:
 # ── Source: vCenter datastore over HTTPS ──────────────────────────────────────
 
 class DatastoreSource:
-    def __init__(self, base_url: str, cookie: str, dc_name: str):
+    def __init__(self, base_url: str, cookie: str, dc_name: str, ctx: ssl.SSLContext):
         self.base_url = base_url
         self.cookie = cookie
         self.dc_name = dc_name
-        self.ctx = ssl.create_default_context()
-        self.ctx.check_hostname = False
-        self.ctx.verify_mode = ssl.CERT_NONE
+        self.ctx = ctx
 
     def _request(self, vmware_path: str, method: str) -> urllib.request.Request:
         ds_name, rel_path = split_datastore_path(vmware_path)

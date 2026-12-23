@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
 
@@ -9,6 +9,7 @@ class VCenterBase(BaseModel):
     port: int = 443
     username: str
     ssl_verify: bool = True
+    ca_certificate: Optional[str] = Field(default=None, max_length=60_000)
     is_active: bool = True
 
 
@@ -23,6 +24,7 @@ class VCenterUpdate(BaseModel):
     username: Optional[str] = None
     password: Optional[str] = None
     ssl_verify: Optional[bool] = None
+    ca_certificate: Optional[str] = Field(default=None, max_length=60_000)
     is_active: Optional[bool] = None
 
 

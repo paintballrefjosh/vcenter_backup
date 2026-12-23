@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, DateTime
+from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text
 from sqlalchemy.sql import func
 from app.database import Base
 
@@ -13,6 +13,7 @@ class VCenterServer(Base):
     username = Column(String(128), nullable=False)
     password = Column(String(512), nullable=False)  # encrypted
     ssl_verify = Column(Boolean, default=True, nullable=False)
+    ca_certificate = Column(Text, nullable=True)  # PEM, trusted besides the usual CAs
     is_active = Column(Boolean, default=True, nullable=False)
     last_connected = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

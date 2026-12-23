@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { VCenterServer, VCenterCreate } from '../../types';
-import api from '../../services/api';
+import api, { apiError } from '../../services/api';
 import { Plus, Pencil, Trash2, Server, Eye, EyeOff, X } from 'lucide-react';
 import Toast from '../UI/Toast';
 import { useTimezone } from '../../context/TimezoneContext';
@@ -20,6 +20,7 @@ function VCenterForm({ server, onSubmit, onCancel }: VCenterFormProps) {
     username: server?.username ?? '',
     password: '',
     ssl_verify: server?.ssl_verify ?? true,
+    ca_certificate: server?.ca_certificate ?? '',
     is_active: server?.is_active ?? true,
   });
   const [showPwd, setShowPwd] = useState(false);
@@ -33,7 +34,7 @@ function VCenterForm({ server, onSubmit, onCancel }: VCenterFormProps) {
     try {
       await onSubmit(form);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'An error occurred');
+      setError(apiError(err, 'Failed to save the vCenter'));
     } finally {
       setLoading(false);
     }
@@ -85,13 +86,29 @@ function VCenterForm({ server, onSubmit, onCancel }: VCenterFormProps) {
           <div className="flex items-center gap-6">
             <label className="flex items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={form.ssl_verify} onChange={(e) => setForm({ ...form, ssl_verify: e.target.checked })} className="w-4 h-4 rounded" />
-              <span className="text-sm text-gray-300">Verify SSL</span>
+              <span className="text-sm text-gray-300">Verify certificate</span>
             </label>
             <label className="flex items-center gap-2 cursor-pointer">
               <input type="checkbox" checked={form.is_active} onChange={(e) => setForm({ ...form, is_active: e.target.checked })} className="w-4 h-4 rounded" />
               <span className="text-sm text-gray-300">Active</span>
             </label>
           </div>
+          {form.ssl_verify && (
+            <div>
+              <label className="label" htmlFor="ca-certificate">CA certificate (optional)</label>
+              <textarea
+                id="ca-certificate"
+                className="input font-mono text-xs h-28"
+                value={form.ca_certificate ?? ''}
+                onChange={(e) => setForm({ ...form, ca_certificate: e.target.value })}
+                placeholder="-----BEGIN CERTIFICATE-----"
+                spellCheck={false}
+              />
+              <p className="mt-1 text-xs text-gray-500">
+                Needed when vCenter uses its own certificates. Get it from "Download trusted root CA certificates" on the vCenter's home page.
+              </p>
+            </div>
+          )}
           <div className="flex gap-3 pt-2">
             <button type="button" onClick={onCancel} className="btn-secondary flex-1">Cancel</button>
             <button type="submit" disabled={loading} className="btn-primary flex-1">{loading ? 'Saving...' : server ? 'Update' : 'Add'}</button>

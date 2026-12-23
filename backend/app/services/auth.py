@@ -3,7 +3,7 @@ import math
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from jose import JWTError, jwt
+import jwt
 from passlib.context import CryptContext
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
@@ -49,7 +49,7 @@ async def user_from_token(db: AsyncSession, token: str, kind: str) -> Optional[U
     """The active user a token belongs to, or None if it isn't valid for this use."""
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-    except JWTError:
+    except jwt.PyJWTError:
         return None
     if payload.get("type") != kind or not payload.get("sub"):
         return None

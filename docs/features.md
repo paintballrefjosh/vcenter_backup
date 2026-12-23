@@ -116,7 +116,7 @@ Each target card shows current utilization with a color-coded progress bar. Pass
 Configure VMware vCenter connections:
 - Display name, hostname, port (default 443)
 - Username and password (encrypted at rest)
-- SSL verification toggle
+- Certificate verification, for the connection and for copying disks, optionally with your own CA certificate
 - Active/inactive toggle
 
 ### Alerts & Notifications

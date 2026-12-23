@@ -531,7 +531,7 @@ class BackupService:
         await self._run_exclusive(job_id, lambda: self._execute_job(db, job_id))
 
     async def _execute_job(self, db: AsyncSession, job_id: int) -> None:
-        from app.services.vcenter import vcenter_service
+        from app.services.vcenter import ssl_context, vcenter_service
 
         # 1. Load job; skip if not found or not pending
         # 2. Mark as running
@@ -644,6 +644,7 @@ class BackupService:
                 src = transfer.DatastoreSource(
                     f"https://{si._stub.host.split(':')[0]}", si._stub.cookie,
                     _find_datacenter_name(si.RetrieveContent(), vm),
+                    ssl_context(server.ssl_verify, server.ca_certificate),
                 )
                 total = sum(src.size(f.vmware_path) or f.size for f in files)
                 return ref, vm_disks, files, src, total
@@ -1139,7 +1140,7 @@ class BackupService:
         Overwrite a VM's disks with those of a backup. Everything that can be
         checked is checked before the VM is touched.
         """
-        from app.services.vcenter import vcenter_service
+        from app.services.vcenter import ssl_context, vcenter_service
 
         job = await self._start(db, job_id, "Checking backup and VM...")
         if not job:
@@ -1209,6 +1210,7 @@ class BackupService:
                 src = transfer.DatastoreSource(
                     f"https://{si._stub.host.split(':')[0]}", si._stub.cookie,
                     _find_datacenter_name(si.RetrieveContent(), vm),
+                    ssl_context(server.ssl_verify, server.ca_certificate),
                 )
                 return items, src, [vm.summary.config.uuid, str(vm._moId)]
 

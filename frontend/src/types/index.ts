@@ -27,6 +27,7 @@ export interface VCenterServer {
   port: number;
   username: string;
   ssl_verify: boolean;
+  ca_certificate: string | null;
   is_active: boolean;
   last_connected: string | null;
   created_at: string;
@@ -39,6 +40,7 @@ export interface VCenterCreate {
   username: string;
   password: string;
   ssl_verify: boolean;
+  ca_certificate: string | null;
   is_active: boolean;
 }
 

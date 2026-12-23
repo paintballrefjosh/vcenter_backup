@@ -1,10 +1,10 @@
 """Tests against the real FastAPI app with a temporary database."""
+import re
 import asyncio
 import json
 
 import httpx
 import pytest
-from fastapi.routing import APIRoute
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app import main
@@ -56,17 +56,12 @@ async def c(tmp_path, monkeypatch):
 async def test_every_route_needs_a_login(c):
     public = {('POST', '/api/auth/login'), ('POST', '/api/auth/refresh'), ('GET', '/health')}
     checked = 0
-    for r in main.app.routes:
-        if not isinstance(r, APIRoute):
-            continue
-        for method in r.methods:
-            if (method, r.path) in public:
+    for route, methods in main.app.openapi()['paths'].items():
+        for method in (m.upper() for m in methods):
+            if (method, route) in public:
                 continue
-            path = r.path
-            for p in r.param_convertors:
-                path = path.replace('{%s}' % p, '1')
-            res = await c.http.request(method, path)
-            assert res.status_code == 401, (method, r.path, res.status_code)
+            res = await c.http.request(method, re.sub(r'{\w+}', '1', route))
+            assert res.status_code == 401, (method, route, res.status_code)
             checked += 1
     assert checked > 35
 
