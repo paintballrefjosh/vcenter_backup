@@ -233,7 +233,9 @@ class _Auth(paramiko.ServerInterface):
 
     def check_channel_exec_request(self, channel, command):
         def run():
-            channel.send_exit_status(subprocess.run(command, shell=True).returncode)
+            done = subprocess.run(command, shell=True, stdout=subprocess.PIPE)
+            channel.sendall(done.stdout)
+            channel.send_exit_status(done.returncode)
             channel.close()
         threading.Thread(target=run, daemon=True).start()
         return True

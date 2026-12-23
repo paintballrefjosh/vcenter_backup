@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { HardDriveDownload } from 'lucide-react';
-import { BackupJob, VMBackupAssignment } from '../../types';
-import api from '../../services/api';
+import { BackupJob, CheckStatus, VMBackupAssignment } from '../../types';
+import api, { apiError } from '../../services/api';
 import { useTimezone } from '../../context/TimezoneContext';
 import { formatBytes, formatDateTime, formatDistanceToNow } from '../../utils/format';
 
@@ -30,6 +30,8 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
   const { timezone } = useTimezone();
   const [jobs, setJobs] = useState<BackupJob[] | null>(null);
   const [failed, setFailed] = useState(false);
+  const [checks, setChecks] = useState<CheckStatus | null>(null);
+  const [checkError, setCheckError] = useState('');
 
   const load = useCallback(() => {
     api.get<BackupJob[]>('/backups/jobs', { params: { vm_name: assignment.vm_name } })
@@ -38,7 +40,18 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
         setFailed(false);
       })
       .catch(() => setFailed(true));
+    api.get<CheckStatus>('/backups/checks').then((r) => setChecks(r.data)).catch(() => {});
   }, [assignment.vm_id, assignment.vm_name]);
+
+  const check = async () => {
+    setCheckError('');
+    try {
+      await api.post(`/backups/assignments/${assignment.id}/check`);
+      load();
+    } catch (e) {
+      setCheckError(apiError(e, 'Could not start the check'));
+    }
+  };
 
   useEffect(() => {
     load();
@@ -55,6 +68,9 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
   if (!jobs) return <p className="text-xs text-gray-500 py-2">{failed ? 'Could not load the backups.' : 'Loading backups...'}</p>;
 
   const backups = jobs.filter((j) => j.type !== 'restore' && j.status === 'success');
+  const isThis = (vm: { vcenter_id: number; vm_id: string }) => vm.vcenter_id === assignment.vcenter_id && vm.vm_id === assignment.vm_id;
+  const checking = checks?.running && isThis(checks.running) ? checks.running : null;
+  const waiting = !!checks?.waiting.some(isThis);
   const restore = jobs.find((j) => j.type === 'restore');
 
   return (
@@ -73,9 +89,13 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
             <span className="text-gray-500 tabular-nums">{formatBytes(job.total_size_bytes || job.size_bytes)}</span>
             {!job.verified
               ? <span className="text-amber-400" title="Made before backups were verified. It may hold old data or none.">Unverified</span>
-              : job.error_message
+              : job.damage ? null : job.error_message
                 ? <span className="text-amber-400" title={job.error_message}>Needs checking</span>
                 : <span className="text-green-400">Verified</span>}
+            {job.damage && <span className="text-red-400" title={job.damage}>Damaged</span>}
+            {job.checked_at && !job.damage && (
+              <span className="text-gray-500" title={formatDateTime(job.checked_at, timezone)}>checked {formatDistanceToNow(job.checked_at)}</span>
+            )}
             {canRestore && (
               <button
                 onClick={() => onRestore(job)}
@@ -91,6 +111,12 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
       <div className="flex items-center gap-3 py-1.5">
         {backups.length > MAX_SHOWN && <span className="text-xs text-gray-500">{backups.length - MAX_SHOWN} older not shown</span>}
         {history}
+        {checking ? <span className="text-xs text-blue-400">Checking for damage, {checking.percent}%</span>
+          : waiting ? <span className="text-xs text-gray-400">Check starts when no backup is running</span>
+            : canRestore && backups.some((j) => j.has_checksums) && (
+              <button onClick={check} className="text-xs text-primary-400 hover:text-primary-300">Check for damage</button>
+            )}
+        {checkError && <span className="text-xs text-red-400">{checkError}</span>}
       </div>
     </div>
   );

@@ -174,7 +174,7 @@ async def test_api_requires_confirmation_for_unverified_backups(env):
                 job.id, RestoreRequest(allow_unverified=True, restore_datastore='x'), None, db)
         r = await api.restore_from_job(job.id, RestoreRequest(allow_unverified=True, power_on=True), None, db)
         assert r.status == JobStatus.pending and r.restore_power_on
-        with pytest.raises(HTTPException, match='A restore is using'):
+        with pytest.raises(HTTPException, match='A restore or a check is using'):
             await api.delete_job(job.id, None, db)
 
 

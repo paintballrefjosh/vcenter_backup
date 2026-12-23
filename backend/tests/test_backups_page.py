@@ -50,3 +50,17 @@ async def test_health_ignores_unverified_backups_and_reports_the_latest_job(c): 
     rows = await health()
     assert rows[1]['latest_job']['status'] == 'failed' and rows[1]['latest_job']['error_message'] == 'boom'
     assert rows[2]['latest_job'] is None
+
+
+async def test_jobs_queued_together_have_a_fixed_order(c):  # noqa: F811
+    await seed(c)
+    async with c.sessions() as db:
+        now = datetime.utcnow()
+        db.add_all(BackupJob(id=i, vm_name='x', vm_id='x', status=JobStatus.success, type=JobType.full, created_at=now)
+                   for i in (13, 11, 15, 12, 14))
+        await db.commit()
+    h, ids = await c.headers('viewer'), []
+    for offset in (0, 2, 4):
+        r = await c.http.get(f'/api/backups/jobs?limit=2&offset={offset}', headers=h)
+        ids += [j['id'] for j in r.json()]
+    assert ids[:5] == [15, 14, 13, 12, 11]

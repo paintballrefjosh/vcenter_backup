@@ -89,6 +89,7 @@ async def vm_health(
                 BackupJob.type != JobType.restore,
                 # Backups from before verification existed may hold no data
                 BackupJob.verified == True,  # noqa: E712
+                BackupJob.damage.is_(None),
             )
             .order_by(BackupJob.end_time.desc())
             .limit(1)

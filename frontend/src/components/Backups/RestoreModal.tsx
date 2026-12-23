@@ -19,6 +19,7 @@ export default function RestoreModal({ job, onClose, onQueued }: Props) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
 
+  const needsOk = !job.verified || !!job.damage;
   const target = altVm.trim() || job.vm_name;
 
   const restore = async () => {
@@ -84,12 +85,13 @@ export default function RestoreModal({ job, onClose, onQueued }: Props) {
               )}
             </span>
           </label>
-          {!job.verified && (
+          {needsOk && (
             <label className="flex items-start gap-2 p-3 rounded-lg bg-amber-950/30 border border-amber-800/40 text-xs text-amber-300 cursor-pointer">
               <input type="checkbox" className="mt-0.5" checked={oldOk} onChange={(e) => setOldOk(e.target.checked)} />
               <span>
-                This backup was made before backups were verified. Its disks may be much older
-                than its date, and restoring it could roll the VM back months. Restore it anyway.
+                {job.damage
+                  ? `This backup is damaged on the backup target (${job.damage}). The restored VM may not start or may have lost data. Pick another backup if you can. Restore it anyway.`
+                  : 'This backup was made before backups were verified. Its disks may be much older than its date, and restoring it could roll the VM back months. Restore it anyway.'}
               </span>
             </label>
           )}
@@ -103,7 +105,7 @@ export default function RestoreModal({ job, onClose, onQueued }: Props) {
           </button>
           <button
             onClick={restore}
-            disabled={saving || (!job.verified && !oldOk)}
+            disabled={saving || (needsOk && !oldOk)}
             className="disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2 text-sm rounded-lg bg-teal-700 text-white hover:bg-teal-600 transition-colors font-medium"
           >
             {saving ? 'Starting...' : 'Restore VM'}

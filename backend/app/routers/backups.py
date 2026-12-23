@@ -9,6 +9,7 @@ from app.database import get_db, AsyncSessionLocal
 from app.services.auth import get_current_admin, get_current_user
 from app.services.vcenter import vcenter_service
 from app.services.backup import backup_service
+from app.services.checks import backup_checker
 from app.websockets.manager import backup_manager
 from app.models.backup import BackupGroup, BackupJob, VMBackupAssignment, JobStatus, JobType
 from app.models.vcenter import VCenterServer
@@ -182,6 +183,28 @@ async def run_assignment_backup(
     return job
 
 
+@router.post("/assignments/{assignment_id}/check", status_code=status.HTTP_202_ACCEPTED)
+async def check_backups(
+    assignment_id: int,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Check a VM's backups for damage as soon as no backup is running."""
+    assignment = await db.get(VMBackupAssignment, assignment_id)
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    if not await backup_checker.request(db, assignment.vcenter_id, assignment.vm_id):
+        raise HTTPException(
+            status_code=400,
+            detail="These backups have no checksums yet. The next backup will.")
+
+
+@router.get("/checks")
+async def current_checks(current_user: User = Depends(get_current_user)):
+    """The check that is running and those that were asked for."""
+    return backup_checker.status()
+
+
 @router.put("/assignments/{assignment_id}", response_model=VMBackupAssignmentRead)
 async def update_assignment(
     assignment_id: int,
@@ -260,8 +283,8 @@ async def delete_job(
         raise HTTPException(status_code=404, detail="Job not found")
     if job.status == JobStatus.running:
         raise HTTPException(status_code=400, detail="The job is still running. Stop it first.")
-    if job_id in await backup_service.backups_being_restored(db):
-        raise HTTPException(status_code=400, detail="A restore is using this backup")
+    if job_id in await backup_service.backups_in_use(db):
+        raise HTTPException(status_code=400, detail="A restore or a check is using this backup")
     try:
         await backup_service.delete_job_files(db, job_id)
     except ValueError as e:
@@ -307,6 +330,10 @@ async def restore_from_job(
             detail="This backup was made before backups were verified and may contain old data. "
                    "Confirm that you want to restore it anyway.",
         )
+    if source_job.damage and not body.allow_unverified:
+        raise HTTPException(
+            status_code=409,
+            detail=f"This backup is damaged ({source_job.damage}). Confirm that you want to restore it anyway.")
     restore_job = BackupJob(
         group_id=source_job.group_id,
         vm_name=source_job.vm_name,

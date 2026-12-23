@@ -6,7 +6,7 @@ import Toast from '../UI/Toast';
 
 const alertLabels: Record<AlertType, { title: string; description: string }> = {
   backup_complete: { title: 'Backup Complete', description: 'Notify when a backup job finishes successfully' },
-  backup_failed: { title: 'Backup Problems', description: 'Notify when a backup or restore fails, or a backup looks too small' },
+  backup_failed: { title: 'Backup Problems', description: 'Notify when a backup or restore fails, or a backup looks too small or is damaged' },
   storage_warning: { title: 'Storage Warning', description: 'Notify when a backup target is almost full or unavailable' },
   vcenter_disconnected: { title: 'vCenter Disconnected', description: 'Notify when a vCenter connection is lost' },
 };

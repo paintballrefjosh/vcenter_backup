@@ -18,8 +18,12 @@ one file: "web-flat.vmdk.pieces/0000000", "0000001" and so on. Joined in order
 they are the disk. Each backup has every piece, so it is complete by itself;
 unchanged pieces are hardlinks to those of the previous backup.
 
+Every backup has a list of checksums, taken from the data as it arrived. For
+linked pieces they come from the previous backup. services/checks.py uses them.
+
 Everything here is synchronous and runs in an executor thread.
 """
+import hashlib
 import http.client
 import io
 import os
@@ -44,6 +48,10 @@ CHUNK_SIZE = 1024 * 1024
 # size is still restored, but not linked from.
 PIECE_SIZE = 64 * 1024 * 1024
 PIECES_SUFFIX = '.pieces'
+
+# In the format of the sha256sum command: "cd job_1 && sha256sum -c SHA256SUMS"
+SUMS_FILE = 'SHA256SUMS'
+_SUMS_LINE = re.compile(r'([0-9a-f]{64}) [ *](.+)')
 _ZERO_CHUNK = bytes(CHUNK_SIZE)
 
 # Format marker for BackupJob.cbt_change_ids. Records written before this format
@@ -313,6 +321,11 @@ class DatastoreSource:
 #   list_files()            {name: size} of the files in this job's directory,
 #                           with a disk stored in pieces listed as one file
 #   open_read(name)         object with read(n) and close()
+#   open_file(path)         the same, for one stored file such as a piece
+#   inventory()             {path: (identity, size)} of every stored file. Paths
+#                           with the same identity are hardlinks to the same data;
+#                           None if that isn't known
+#   hash_files(paths)       {path: SHA-256, or None if it can't be read}
 #   close()
 #
 # and if supports_pieces:
@@ -329,6 +342,45 @@ def piece_name(index: int) -> str:
 
 def piece_path(name: str, index: int) -> str:
     return f"{name}{PIECES_SUFFIX}/{piece_name(index)}"
+
+
+def read_sums(dest, previous: bool = False) -> dict[str, str]:
+    """
+    {path: SHA-256} of a backup's files. Raises FileNotFoundError if it has no
+    list, and ValueError if that is damaged.
+    """
+    reader = dest.open_file(SUMS_FILE, previous=True) if previous else dest.open_file(SUMS_FILE)
+    try:
+        data = b''
+        while chunk := reader.read(CHUNK_SIZE):
+            data += chunk
+    finally:
+        reader.close()
+    sums = {}
+    for line in data.decode('utf-8').splitlines():
+        match = _SUMS_LINE.fullmatch(line)
+        if not match:
+            raise ValueError("unreadable line")
+        sums[match[2]] = match[1]
+    if not sums:
+        raise ValueError("empty")
+    return sums
+
+
+def _write_sums(dest, sums: dict[str, str]) -> None:
+    data = ''.join(f"{digest}  {path}\n" for path, digest in sorted(sums.items())).encode()
+    writer = dest.create(SUMS_FILE)
+    writer.write_at(0, data)
+    writer.finish(len(data))
+    if dest.stored_size(SUMS_FILE) != len(data):
+        raise Exception("The list of checksums was not stored completely")
+
+
+def _hash_reader(reader) -> str:
+    digest = hashlib.sha256()
+    while chunk := reader.read(CHUNK_SIZE):
+        digest.update(chunk)
+    return digest.hexdigest()
 
 
 def pieces_total(name: str, sizes: dict[str, int]) -> int:
@@ -457,8 +509,30 @@ class LocalDestination(_PiecesMixin):
         for n in names:
             os.link(f"{source}/{n}", f"{target}/{n}")
 
-    def open_file(self, name: str):
-        return open(os.path.join(self.job_dir, name), 'rb')
+    def open_file(self, name: str, previous: bool = False):
+        return open(os.path.join(self.prev_dir if previous else self.job_dir, name), 'rb')
+
+    def inventory(self) -> dict[str, tuple]:
+        if not os.path.isdir(self.job_dir):
+            raise FileNotFoundError(self.job_dir)
+        found = {}
+        for folder, _, names in os.walk(self.job_dir):
+            for n in names:
+                path = os.path.join(folder, n)
+                st = os.stat(path)
+                found[os.path.relpath(path, self.job_dir)] = ((st.st_dev, st.st_ino), st.st_size)
+        return found
+
+    def hash_files(self, paths: List[str]) -> dict[str, Optional[str]]:
+        hashes = {}
+        for path in paths:
+            try:
+                with self.open_file(path) as f:
+                    hashes[path] = _hash_reader(f)
+            except OSError:
+                os.listdir(self.job_dir)  # raises if it's the whole storage that is gone
+                hashes[path] = None
+        return hashes
 
     def close(self) -> None:
         pass
@@ -527,8 +601,59 @@ class SSHDestination(_PiecesMixin):
             if code != 0:
                 raise OSError(f"ln ended with status {code}")
 
-    def open_file(self, name: str) -> _SFTPReader:
-        return _SFTPReader(self.sftp.file(f"{self.job_dir}/{name}", 'rb'), self.stored_size(name))
+    def open_file(self, name: str, previous: bool = False) -> _SFTPReader:
+        path = f"{self.prev_dir if previous else self.job_dir}/{name}"
+        return _SFTPReader(self.sftp.file(path, 'rb'), self.sftp.stat(path).st_size)
+
+    def _run(self, command: str) -> tuple[int, bytes]:
+        """Run a command on the backup server. Returns its exit status and output."""
+        _, stdout, _ = self.client.exec_command(f"{command} 2>/dev/null")
+        output = stdout.read()
+        code = stdout.channel.recv_exit_status()
+        if code < 0:
+            raise ConnectionError("Lost the connection to the backup server")
+        return code, output
+
+    def inventory(self) -> dict[str, tuple]:
+        self.sftp.stat(self.job_dir)  # raises FileNotFoundError
+        code, output = self._run(
+            f"cd {shlex.quote(self.job_dir)} && find . -type f -printf '%D:%i %s %P\\0'")
+        if code == 0:
+            entries = [e.split(' ', 2) for e in output.decode('utf-8', 'surrogateescape').split('\0') if e]
+            return {path: (identity, int(size)) for identity, size, path in entries}
+        # No GNU find there
+        files, folders = self._scan()
+        found = {n: (None, size) for n, size in files.items()}
+        for folder in folders:
+            for a in self.sftp.listdir_attr(f"{self.job_dir}/{folder}"):
+                found[f"{folder}/{a.filename}"] = (None, a.st_size)
+        return found
+
+    def hash_files(self, paths: List[str]) -> dict[str, Optional[str]]:
+        # The server reads its own disks, so nothing crosses the network. At the
+        # lowest priority, to stay out of the way of everything else it does.
+        code, output = self._run(
+            f"cd {shlex.quote(self.job_dir)} && "
+            "nice -n 19 $(command -v ionice >/dev/null && echo ionice -c 3) "
+            f"sha256sum -- {' '.join(shlex.quote(p) for p in paths)}")
+        hashes: dict[str, Optional[str]] = dict.fromkeys(paths)
+        if code <= 1:  # 1: some of the files could not be read
+            for line in output.decode('utf-8', 'surrogateescape').splitlines():
+                match = _SUMS_LINE.fullmatch(line)
+                if match and match[2] in hashes:
+                    hashes[match[2]] = match[1]
+            return hashes
+        # No sha256sum there: read the files from here
+        for path in paths:
+            try:
+                reader = self.open_file(path)
+            except FileNotFoundError:
+                continue
+            try:
+                hashes[path] = _hash_reader(reader)
+            finally:
+                reader.close()
+        return hashes
 
     def close(self) -> None:
         for conn in (self.sftp, self.client):
@@ -619,6 +744,17 @@ class SMBDestination:
     def open_read(self, name: str) -> _SMBReader:
         return _SMBReader(self.conn, self.share, f"{self.job_dir}/{name}")
 
+    open_file = open_read
+
+    def inventory(self) -> dict[str, tuple]:
+        parent, _, folder = self.job_dir.rpartition('/')
+        if folder not in [e.filename for e in self.conn.listPath(self.share, parent or '/')]:
+            raise FileNotFoundError(self.job_dir)
+        return {n: (None, size) for n, size in self.list_files().items()}
+
+    def hash_files(self, paths: List[str]) -> dict[str, Optional[str]]:
+        return {p: _hash_reader(self.open_file(p)) for p in paths}
+
     def close(self) -> None:
         try:
             self.conn.close()
@@ -629,9 +765,9 @@ class SMBDestination:
 # ── Copying ───────────────────────────────────────────────────────────────────
 
 def _copy_file(source: DatastoreSource, dest, item: BackupFile,
-               on_bytes: Callable[[int], None]) -> tuple[int, int]:
+               on_bytes: Callable[[int], None], sums: dict[str, str]) -> tuple[int, int]:
     """
-    Copy one file and verify it arrived whole.
+    Copy one file, verify it arrived whole and add its checksum to sums.
     Returns (logical size, bytes actually written excluding zero blocks).
     """
     with source.open(item.vmware_path) as resp:
@@ -639,6 +775,7 @@ def _copy_file(source: DatastoreSource, dest, item: BackupFile,
         expected = int(header) if header is not None else None
         writer = dest.create(item.filename)
         received = written = 0
+        digest = hashlib.sha256()
         try:
             while True:
                 chunk = resp.read(CHUNK_SIZE)
@@ -647,6 +784,7 @@ def _copy_file(source: DatastoreSource, dest, item: BackupFile,
                 if chunk != _ZERO_CHUNK[:len(chunk)]:
                     writer.write_at(received, chunk)
                     written += len(chunk)
+                digest.update(chunk)
                 received += len(chunk)
                 on_bytes(len(chunk))
             # A dropped connection just looks like end-of-file, so compare.
@@ -668,6 +806,7 @@ def _copy_file(source: DatastoreSource, dest, item: BackupFile,
         raise Exception(
             f"Stored file {item.filename} is {stored} bytes, expected {received}"
         )
+    sums[item.filename] = digest.hexdigest()
     return received, written
 
 
@@ -694,10 +833,12 @@ def _reusable_pieces(dest, name: str, size: int, areas: Optional[List[tuple]]) -
 
 def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
                  areas: Optional[List[tuple]], on_bytes: Callable[[int], None],
-                 on_linked: Callable[[int], None]) -> int:
+                 on_linked: Callable[[int], None], sums: dict[str, str],
+                 prev_sums: dict[str, str]) -> int:
     """
     Store a disk of `size` bytes in pieces, copying only what isn't known to be
-    unchanged. Returns the bytes written excluding zero blocks.
+    unchanged. Adds the checksums of the pieces to sums, except of linked ones
+    that prev_sums doesn't have. Returns the bytes written excluding zero blocks.
     """
     name = item.filename
     dest.start_pieces(name)
@@ -705,6 +846,11 @@ def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
     count = (size + PIECE_SIZE - 1) // PIECE_SIZE
     on_linked(sum(min(PIECE_SIZE, size - i * PIECE_SIZE)
                   for i in range(count) if piece_name(i) in linked))
+
+    for i in range(count):
+        path = piece_path(name, i)
+        if piece_name(i) in linked and path in prev_sums:
+            sums[path] = prev_sums[path]
 
     # Neighbouring pieces are read in one request
     runs: List[List[int]] = []
@@ -724,6 +870,7 @@ def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
             for i in range(first, end):
                 piece_size = min(PIECE_SIZE, size - i * PIECE_SIZE)
                 writer = dest.create(piece_path(name, i))
+                digest = hashlib.sha256()
                 try:
                     pos = 0
                     while pos < piece_size:
@@ -735,6 +882,7 @@ def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
                         if chunk != _ZERO_CHUNK[:len(chunk)]:
                             writer.write_at(pos, chunk)
                             written += len(chunk)
+                        digest.update(chunk)
                         pos += len(chunk)
                         on_bytes(len(chunk))
                     writer.finish(piece_size)
@@ -744,6 +892,7 @@ def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
                     except Exception:
                         pass
                     raise
+                sums[piece_path(name, i)] = digest.hexdigest()
 
     stored = dest.piece_sizes(name)
     if len(stored) != count or pieces_total(name, stored) != size:
@@ -776,6 +925,13 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
     extents = [item.device_key for item in plan if item.device_key is not None]
 
     dest.prepare()
+    sums: dict[str, str] = {}
+    prev_sums: dict[str, str] = {}
+    if pieces and prev_cbt_record and dest.prev_dir:
+        try:
+            prev_sums = read_sums(dest, previous=True)
+        except (OSError, ValueError) as e:
+            print(f"No checksums for data reused from the previous backup: {e}")
     written_total = 0
     disk_bytes = {d.device_key: 0 for d in disks}
 
@@ -790,9 +946,10 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
                 # the file if that file is the whole disk.
                 if prev_id and size == disk.capacity and extents.count(disk.device_key) == 1:
                     areas = changed_areas(vm, snapshot_ref, disk, prev_id)
-                written = _copy_pieces(source, dest, item, size, areas, on_bytes, on_linked)
+                written = _copy_pieces(source, dest, item, size, areas, on_bytes, on_linked,
+                                        sums, prev_sums)
             else:
-                size, written = _copy_file(source, dest, item, on_bytes)
+                size, written = _copy_file(source, dest, item, on_bytes, sums)
         except urllib.error.HTTPError as e:
             if e.code == 404 and not item.required:
                 print(f"Optional file not on datastore, skipped: {item.vmware_path}")
@@ -808,6 +965,7 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
                 f"Backup of disk {disk.descriptor} is incomplete: "
                 f"{disk_bytes[disk.device_key]} of {disk.capacity} bytes"
             )
+    _write_sums(dest, sums)
     return written_total
 
 

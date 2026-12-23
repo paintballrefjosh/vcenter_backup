@@ -124,6 +124,9 @@ export interface BackupJob {
   restore_vm_name: string | null;
   restore_datastore: string | null;
   restore_power_on: boolean;
+  has_checksums: boolean;
+  checked_at: string | null;
+  damage: string | null;
   stop_requested: boolean;
   created_at: string;
 }
@@ -249,4 +252,11 @@ export interface BandwidthPoint {
   timestamp: string;
   upload_mbps: number;
   download_mbps: number;
+}
+
+// ---- Damage checks ----
+interface CheckedVM { vcenter_id: number; vm_id: string }
+export interface CheckStatus {
+  running: (CheckedVM & { percent: number }) | null;
+  waiting: CheckedVM[];
 }

@@ -14,6 +14,7 @@ from app.services.alerts import notify, resolve
 from app.services.auth import get_password_hash
 from app.services.vcenter import vcenter_service
 from app.services.backup import CANCELLED_MESSAGE, PARTIAL_RESTORE_MESSAGE, backup_service
+from app.services.checks import backup_checker
 from app.services.schedule import get_timezone, is_due, may_start
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
@@ -237,7 +238,7 @@ async def backup_scheduler():
                             BackupJob.vm_id == assignment.vm_id,
                             BackupJob.group_id == assignment.group_id,
                             BackupJob.type != JobType.restore,
-                        ).order_by(BackupJob.created_at.desc()).limit(1)
+                        ).order_by(BackupJob.id.desc()).limit(1)
                     )
                     last_job = last_job_result.scalar_one_or_none()
                     if last_job is not None and last_job.status == JobStatus.failed:
@@ -255,6 +256,7 @@ async def backup_scheduler():
                             BackupJob.vm_id == assignment.vm_id,
                             BackupJob.group_id == assignment.group_id,
                             BackupJob.status == JobStatus.success,
+                            BackupJob.damage.is_(None),
                             BackupJob.type == JobType.full,
                         ).order_by(BackupJob.end_time.desc()).limit(1)
                     )
@@ -266,6 +268,7 @@ async def backup_scheduler():
                             BackupJob.vm_id == assignment.vm_id,
                             BackupJob.group_id == assignment.group_id,
                             BackupJob.status == JobStatus.success,
+                            BackupJob.damage.is_(None),
                             BackupJob.type != JobType.restore,
                         ).order_by(BackupJob.end_time.desc()).limit(1)
                     )
@@ -392,13 +395,15 @@ async def lifespan(app: FastAPI):
     executor_task = asyncio.create_task(job_executor())
     scheduler_task = asyncio.create_task(backup_scheduler())
     new_vm_task = asyncio.create_task(new_vm_watcher())
+    check_task = asyncio.create_task(backup_checker.run())
     yield
     # Shutdown
     poller_task.cancel()
     executor_task.cancel()
     scheduler_task.cancel()
     new_vm_task.cancel()
-    for task in (poller_task, executor_task, scheduler_task, new_vm_task):
+    check_task.cancel()
+    for task in (poller_task, executor_task, scheduler_task, new_vm_task, check_task):
         try:
             await task
         except asyncio.CancelledError:
