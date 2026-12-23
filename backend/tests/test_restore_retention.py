@@ -55,8 +55,8 @@ async def test_backup_after_restore_does_not_trust_old_change_ids(env):
     bad = await env.run()
     assert (await restore(env, good)).status == JobStatus.success
     after = await env.run(JobType.incremental)      # CBT itself reports "unchanged"
-    assert env.disk(bad).read_bytes()[:1] == b'B'
-    assert env.disk(after).read_bytes()[:1] == b'A'
+    assert env.data(bad)[:1] == b'B'
+    assert env.data(after)[:1] == b'A'
 
 
 async def test_missing_backup_leaves_vm_alone(env):

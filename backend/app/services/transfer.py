@@ -4,7 +4,7 @@ Copying a VM's files from the vCenter datastore to a backup destination.
 Rules this module enforces, because breaking any of them produces a backup that
 looks successful but cannot be trusted:
 
-* A disk may only be hardlinked from the previous backup when Changed Block
+* Data may only be hardlinked from the previous backup when Changed Block
   Tracking proves it has not changed. File size proves nothing: virtual disks
   have a fixed size.
 * Every file must arrive complete. A short download, a missing disk or a stored
@@ -12,6 +12,11 @@ looks successful but cannot be trusted:
 * A job always writes into an empty directory. Files left by an earlier attempt
   may be hardlinks into an older backup, so they are unlinked and never opened
   for writing.
+
+With Changed Block Tracking, a disk is stored as a folder of pieces instead of
+one file: "web-flat.vmdk.pieces/0000000", "0000001" and so on. Joined in order
+they are the disk. Each backup has every piece, so it is complete by itself;
+unchanged pieces are hardlinks to those of the previous backup.
 
 Everything here is synchronous and runs in an executor thread.
 """
@@ -34,6 +39,11 @@ from app.services.storage import (
 )
 
 CHUNK_SIZE = 1024 * 1024
+
+# Size of a stored piece. May be changed: a backup whose pieces have another
+# size is still restored, but not linked from.
+PIECE_SIZE = 64 * 1024 * 1024
+PIECES_SUFFIX = '.pieces'
 _ZERO_CHUNK = bytes(CHUNK_SIZE)
 
 # Format marker for BackupJob.cbt_change_ids. Records written before this format
@@ -161,26 +171,26 @@ def plan_backup(vm, disks: List[DiskInfo]) -> List[BackupFile]:
 
 # ── Changed Block Tracking ────────────────────────────────────────────────────
 
-def disk_unchanged(vm, snapshot_ref, disk: DiskInfo, prev_change_id: str) -> bool:
+def changed_areas(vm, snapshot_ref, disk: DiskInfo, prev_change_id: str) -> Optional[List[tuple]]:
     """
-    True only if vSphere confirms that no block of the disk changed since
-    prev_change_id. Any doubt or error means False, i.e. copy the disk.
+    The (offset, length) areas of the disk written since prev_change_id. None if
+    vSphere can't say for sure, in which case the whole disk must be copied.
     """
     try:
+        areas = []
         offset = 0
         # One reply may describe only part of a disk, so walk to the end.
         while offset < disk.capacity:
             info = vm.QueryChangedDiskAreas(snapshot_ref, disk.device_key, offset, prev_change_id)
-            if info.changedArea:
-                return False
+            areas += [(a.start, a.length) for a in info.changedArea or []]
             next_offset = info.startOffset + info.length
-            if next_offset <= offset:
-                return False
+            if info.startOffset > offset or next_offset <= offset:
+                return None
             offset = next_offset
-        return disk.capacity > 0
+        return areas if disk.capacity > 0 else None
     except Exception as e:
         print(f"CBT query failed for {disk.descriptor}, copying the whole disk: {e}")
-        return False
+        return None
 
 
 def build_cbt_record(disks: List[DiskInfo]) -> Optional[dict]:
@@ -222,6 +232,37 @@ class DatastoreSource:
     def open(self, vmware_path: str):
         return urllib.request.urlopen(
             self._request(vmware_path, 'GET'), context=self.ctx, timeout=7200)
+
+    def open_at(self, vmware_path: str, offset: int, length: int, size: int):
+        """
+        Read `length` bytes from `offset` of a file that must be `size` bytes.
+        The response may contain more than that.
+        """
+        name = os.path.basename(vmware_path)
+        request = self._request(vmware_path, 'GET')
+        if length != size:
+            request.add_header('Range', f'bytes={offset}-{offset + length - 1}')
+        resp = urllib.request.urlopen(request, context=self.ctx, timeout=7200)
+        try:
+            if resp.status == 206:
+                expected = f'bytes {offset}-{offset + length - 1}/{size}'
+                got = resp.headers.get('Content-Range')
+                if got != expected:
+                    raise Exception(f"Asked for '{expected}' of {name}, got '{got}'")
+            else:
+                # The whole file: skip to the part we want
+                total = resp.headers.get('Content-Length')
+                if total is not None and int(total) != size:
+                    raise Exception(f"{name} is {total} bytes, expected {size}")
+                while offset > 0:
+                    skipped = len(resp.read(min(CHUNK_SIZE, offset)))
+                    if not skipped:
+                        raise Exception(f"Incomplete download of {name}")
+                    offset -= skipped
+        except BaseException:
+            resp.close()
+            raise
+        return resp
 
     def size(self, vmware_path: str) -> int:
         """Content-Length from a HEAD request, 0 if unknown."""
@@ -271,11 +312,96 @@ class DatastoreSource:
 #   create(name)            start a new file; returns a writer with
 #                           write_at(offset, data) and finish(total_size)
 #   stored_size(name)       size of a file in this job's directory
-#   link_previous(name, n)  hardlink from the previous backup if it holds this
-#                           file with exactly n bytes; False if not possible
-#   list_files()            {name: size} of the files in this job's directory
+#   list_files()            {name: size} of the files in this job's directory,
+#                           with a disk stored in pieces listed as one file
 #   open_read(name)         object with read(n) and close()
 #   close()
+#
+# and if supports_pieces:
+#   start_pieces(name)          make the folder for a disk's pieces
+#   create(piece_path(name, i)) start a piece, as above
+#   piece_sizes(name)           {piece name: size}
+#   link_pieces(name, sizes)    hardlink the given pieces from the previous
+#                               backup. Returns the names that are in place;
+#                               the caller has to copy the others
+
+def piece_name(index: int) -> str:
+    return f"{index:07d}"
+
+
+def piece_path(name: str, index: int) -> str:
+    return f"{name}{PIECES_SUFFIX}/{piece_name(index)}"
+
+
+def pieces_total(name: str, sizes: dict[str, int]) -> int:
+    """Size of the disk these pieces add up to. Raises if one is missing or damaged."""
+    names = sorted(sizes)
+    if not names or names != [piece_name(i) for i in range(len(names))]:
+        raise Exception(f"The backup is damaged: pieces of {name} are missing")
+    full = sizes[names[0]]
+    if any(sizes[n] != full for n in names[:-1]) or not 0 < sizes[names[-1]] <= full:
+        raise Exception(f"The backup is damaged: a piece of {name} has the wrong size")
+    return sum(sizes.values())
+
+
+class _PiecesReader:
+    """Reads the pieces of a disk as if they were one file."""
+    def __init__(self, dest, name: str):
+        self.dest, self.name = dest, name
+        self.count = len(dest.piece_sizes(name))
+        self.next = 0
+        self.current = None
+
+    def read(self, n: int) -> bytes:
+        while True:
+            if self.current is None:
+                if self.next >= self.count:
+                    return b''
+                self.current = self.dest.open_file(piece_path(self.name, self.next))
+                self.next += 1
+            data = self.current.read(n)
+            if data:
+                return data
+            self.close()
+
+    def close(self) -> None:
+        if self.current is not None:
+            self.current.close()
+            self.current = None
+
+
+class _PiecesMixin:
+    """What the destinations that can store pieces have in common."""
+    supports_pieces = True
+
+    def list_files(self) -> dict[str, int]:
+        files, folders = self._scan()
+        for folder in folders:
+            if folder.endswith(PIECES_SUFFIX):
+                name = folder[:-len(PIECES_SUFFIX)]
+                files[name] = pieces_total(name, self.piece_sizes(name))
+        return files
+
+    def open_read(self, name: str):
+        if name + PIECES_SUFFIX in self._scan()[1]:
+            return _PiecesReader(self, name)
+        return self.open_file(name)
+
+    def link_pieces(self, name: str, sizes: dict[str, int]) -> set[str]:
+        if not self.prev_dir or not sizes:
+            return set()
+        try:
+            self._link(f"{self.prev_dir}/{name}{PIECES_SUFFIX}",
+                       f"{self.job_dir}/{name}{PIECES_SUFFIX}", sorted(sizes))
+        except OSError as e:
+            print(f"Could not reuse pieces of {name}: {e}")
+        # Whatever happened, only count what is really there
+        stored = self.piece_sizes(name)
+        wrong = {n: size for n, size in stored.items() if size != sizes.get(n)}
+        if wrong:
+            raise Exception(f"Unexpected pieces of {name} in the new backup: {sorted(wrong)[:5]}")
+        return set(stored)
+
 
 class _FileWriter:
     """Sparse writer over any seekable file object (local or SFTP)."""
@@ -298,7 +424,7 @@ class _FileWriter:
         self.f.close()
 
 
-class LocalDestination:
+class LocalDestination(_PiecesMixin):
     def __init__(self, job_dir: str, prev_dir: Optional[str] = None):
         self.job_dir = job_dir
         self.prev_dir = prev_dir
@@ -315,23 +441,25 @@ class LocalDestination:
     def stored_size(self, name: str) -> int:
         return os.path.getsize(os.path.join(self.job_dir, name))
 
-    def link_previous(self, name: str, size: int) -> bool:
-        if not self.prev_dir:
-            return False
-        prev = os.path.join(self.prev_dir, name)
-        try:
-            if os.path.getsize(prev) != size:
-                return False
-            os.link(prev, os.path.join(self.job_dir, name))
-            return True
-        except OSError:
-            return False
-
-    def list_files(self) -> dict[str, int]:
+    def _scan(self) -> tuple[dict[str, int], List[str]]:
         with os.scandir(self.job_dir) as it:
-            return {e.name: e.stat().st_size for e in it if e.is_file()}
+            entries = list(it)
+        return ({e.name: e.stat().st_size for e in entries if e.is_file()},
+                [e.name for e in entries if e.is_dir()])
 
-    def open_read(self, name: str):
+    def start_pieces(self, name: str) -> None:
+        os.mkdir(os.path.join(self.job_dir, name + PIECES_SUFFIX))
+
+    def piece_sizes(self, name: str, previous: bool = False) -> dict[str, int]:
+        folder = os.path.join(self.prev_dir if previous else self.job_dir, name + PIECES_SUFFIX)
+        with os.scandir(folder) as it:
+            return {e.name: e.stat().st_size for e in it}
+
+    def _link(self, source: str, target: str, names: List[str]) -> None:
+        for n in names:
+            os.link(f"{source}/{n}", f"{target}/{n}")
+
+    def open_file(self, name: str):
         return open(os.path.join(self.job_dir, name), 'rb')
 
     def close(self) -> None:
@@ -359,7 +487,7 @@ class _SFTPReader:
         self.f.close()
 
 
-class SSHDestination:
+class SSHDestination(_PiecesMixin):
     def __init__(self, host: str, username: str, password: str,
                  job_dir: str, prev_dir: Optional[str] = None):
         self.job_dir = job_dir.rstrip('/')
@@ -379,25 +507,29 @@ class SSHDestination:
     def stored_size(self, name: str) -> int:
         return self.sftp.stat(f"{self.job_dir}/{name}").st_size
 
-    def link_previous(self, name: str, size: int) -> bool:
-        if not self.prev_dir:
-            return False
-        prev = f"{self.prev_dir}/{name}"
-        try:
-            if self.sftp.stat(prev).st_size != size:
-                return False
-        except FileNotFoundError:
-            return False
-        _, stdout, _ = self.client.exec_command(
-            f"ln -- {shlex.quote(prev)} {shlex.quote(f'{self.job_dir}/{name}')}"
-        )
-        return stdout.channel.recv_exit_status() == 0
+    def _scan(self) -> tuple[dict[str, int], List[str]]:
+        entries = self.sftp.listdir_attr(self.job_dir)
+        return ({a.filename: a.st_size for a in entries if stat.S_ISREG(a.st_mode)},
+                [a.filename for a in entries if stat.S_ISDIR(a.st_mode)])
 
-    def list_files(self) -> dict[str, int]:
-        return {a.filename: a.st_size for a in self.sftp.listdir_attr(self.job_dir)
-                if stat.S_ISREG(a.st_mode)}
+    def start_pieces(self, name: str) -> None:
+        self.sftp.mkdir(f"{self.job_dir}/{name}{PIECES_SUFFIX}")
 
-    def open_read(self, name: str) -> _SFTPReader:
+    def piece_sizes(self, name: str, previous: bool = False) -> dict[str, int]:
+        folder = self.prev_dir if previous else self.job_dir
+        return {a.filename: a.st_size
+                for a in self.sftp.listdir_attr(f"{folder}/{name}{PIECES_SUFFIX}")}
+
+    def _link(self, source: str, target: str, names: List[str]) -> None:
+        # In batches, to stay well below the limit for a command's length
+        for i in range(0, len(names), 1000):
+            _, stdout, _ = self.client.exec_command(
+                f"cd {shlex.quote(source)} && ln -- {' '.join(names[i:i + 1000])} {shlex.quote(target)}/")
+            code = stdout.channel.recv_exit_status()
+            if code != 0:
+                raise OSError(f"ln ended with status {code}")
+
+    def open_file(self, name: str) -> _SFTPReader:
         return _SFTPReader(self.sftp.file(f"{self.job_dir}/{name}", 'rb'), self.stored_size(name))
 
     def close(self) -> None:
@@ -463,6 +595,8 @@ class _SMBReader:
 
 
 class SMBDestination:
+    supports_pieces = False
+
     def __init__(self, host: str, username: str, password: str, share: str, job_dir: str):
         self.share = share
         self.job_dir = job_dir.rstrip('/')
@@ -479,9 +613,6 @@ class SMBDestination:
 
     def stored_size(self, name: str) -> int:
         return self.conn.getAttributes(self.share, f"{self.job_dir}/{name}").file_size
-
-    def link_previous(self, name: str, size: int) -> bool:
-        return False  # not supported over SMB
 
     def list_files(self) -> dict[str, int]:
         return {e.filename: e.file_size for e in self.conn.listPath(self.share, self.job_dir)
@@ -542,40 +673,127 @@ def _copy_file(source: DatastoreSource, dest, item: BackupFile,
     return received, written
 
 
+def _reusable_pieces(dest, name: str, size: int, areas: Optional[List[tuple]]) -> dict[str, int]:
+    """
+    {piece name: size} of the pieces the previous backup holds unchanged. Empty
+    unless it has the complete disk, in pieces of the current size.
+    """
+    if areas is None or not dest.prev_dir:
+        return {}
+    wanted = {piece_name(i): min(PIECE_SIZE, size - start)
+              for i, start in enumerate(range(0, size, PIECE_SIZE))}
+    try:
+        if dest.piece_sizes(name, previous=True) != wanted:
+            return {}
+    except OSError:
+        return {}
+    for start, length in areas:
+        if length > 0:
+            for i in range(start // PIECE_SIZE, (start + length - 1) // PIECE_SIZE + 1):
+                wanted.pop(piece_name(i), None)
+    return wanted
+
+
+def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
+                 areas: Optional[List[tuple]], on_bytes: Callable[[int], None],
+                 on_linked: Callable[[int], None]) -> int:
+    """
+    Store a disk of `size` bytes in pieces, copying only what isn't known to be
+    unchanged. Returns the bytes written excluding zero blocks.
+    """
+    name = item.filename
+    dest.start_pieces(name)
+    linked = dest.link_pieces(name, _reusable_pieces(dest, name, size, areas))
+    count = (size + PIECE_SIZE - 1) // PIECE_SIZE
+    on_linked(sum(min(PIECE_SIZE, size - i * PIECE_SIZE)
+                  for i in range(count) if piece_name(i) in linked))
+
+    # Neighbouring pieces are read in one request
+    runs: List[List[int]] = []
+    for i in range(count):
+        if piece_name(i) in linked:
+            continue
+        if runs and runs[-1][1] == i:
+            runs[-1][1] = i + 1
+        else:
+            runs.append([i, i + 1])
+
+    written = 0
+    for first, end in runs:
+        start = first * PIECE_SIZE
+        length = min(size, end * PIECE_SIZE) - start
+        with source.open_at(item.vmware_path, start, length, size) as resp:
+            for i in range(first, end):
+                piece_size = min(PIECE_SIZE, size - i * PIECE_SIZE)
+                writer = dest.create(piece_path(name, i))
+                try:
+                    pos = 0
+                    while pos < piece_size:
+                        chunk = resp.read(min(CHUNK_SIZE, piece_size - pos))
+                        if not chunk:  # a dropped connection looks like end-of-file
+                            raise Exception(
+                                f"Incomplete download of {name}: got "
+                                f"{i * PIECE_SIZE + pos} of {size} bytes")
+                        if chunk != _ZERO_CHUNK[:len(chunk)]:
+                            writer.write_at(pos, chunk)
+                            written += len(chunk)
+                        pos += len(chunk)
+                        on_bytes(len(chunk))
+                    writer.finish(piece_size)
+                except BaseException:
+                    try:
+                        writer.abort()
+                    except Exception:
+                        pass
+                    raise
+
+    stored = dest.piece_sizes(name)
+    if len(stored) != count or pieces_total(name, stored) != size:
+        raise Exception(f"The stored pieces of {name} don't add up to {size} bytes")
+    return written
+
+
 def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
                disks: List[DiskInfo], plan: List[BackupFile],
-               tracker=None, prev_cbt_record=None) -> int:
+               tracker=None, prev_cbt_record=None, pieces: bool = False) -> int:
     """
     Copy all planned files to dest and verify them. Returns the bytes written.
 
-    prev_cbt_record is the CBT record of the backup dest can link from. Pass
-    None to copy everything.
+    With pieces, disks are stored in pieces if dest supports that, and those
+    unchanged since the backup with prev_cbt_record are linked from it. Pass
+    None as the record to copy everything.
     """
     def on_bytes(n: int) -> None:
         if tracker:
             tracker.bytes_done += n
 
-    linkable: set[int] = set()
-    for disk in disks:
-        prev_id = previous_change_id(prev_cbt_record, disk)
-        if prev_id and disk_unchanged(vm, snapshot_ref, disk, prev_id):
-            linkable.add(disk.device_key)
+    def on_linked(n: int) -> None:
+        on_bytes(n)
+        if tracker:
+            tracker.linked_bytes += n
+
+    pieces = pieces and dest.supports_pieces
+    by_key = {d.device_key: d for d in disks}
+    extents = [item.device_key for item in plan if item.device_key is not None]
 
     dest.prepare()
     written_total = 0
     disk_bytes = {d.device_key: 0 for d in disks}
 
     for item in plan:
-        if item.device_key in linkable:
-            size = source.size(item.vmware_path)
-            if size > 0 and dest.link_previous(item.filename, size):
-                disk_bytes[item.device_key] += size
-                on_bytes(size)
-                if tracker:
-                    tracker.linked_bytes += size
-                continue
         try:
-            size, written = _copy_file(source, dest, item, on_bytes)
+            if pieces and item.device_key is not None:
+                disk = by_key[item.device_key]
+                size = source.size(item.vmware_path) or disk.capacity
+                areas = None
+                prev_id = previous_change_id(prev_cbt_record, disk)
+                # vSphere reports offsets in the disk. They are only offsets in
+                # the file if that file is the whole disk.
+                if prev_id and size == disk.capacity and extents.count(disk.device_key) == 1:
+                    areas = changed_areas(vm, snapshot_ref, disk, prev_id)
+                written = _copy_pieces(source, dest, item, size, areas, on_bytes, on_linked)
+            else:
+                size, written = _copy_file(source, dest, item, on_bytes)
         except urllib.error.HTTPError as e:
             if e.code == 404 and not item.required:
                 print(f"Optional file not on datastore, skipped: {item.vmware_path}")

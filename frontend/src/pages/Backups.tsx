@@ -479,7 +479,7 @@ export default function Backups() {
                           >
                             {text}
                             {state === 'ok' && !!h?.last_backup_bytes && (
-                              <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)}</span>
+                              <span className="text-gray-500"> · {formatBytes(h.last_backup_bytes)} copied</span>
                             )}
                           </div>
                           <div className="flex gap-1 shrink-0">

@@ -21,6 +21,8 @@ class Datastore:
         self.fail_put: set[str] = set()
         self.on_get = None                # callback(name) before a GET is answered
         self.gets: list[str] = []
+        self.ranges: list[tuple] = []     # (name, start, end) of partial GETs
+        self.support_range = True
         store = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -36,7 +38,15 @@ class Datastore:
                 if data is None:
                     self.send_error(404)
                     return
-                self.send_response(200)
+                asked = self.headers.get('Range') if store.support_range else None
+                total = len(data)
+                if asked:
+                    start, end = (int(n) for n in asked[len('bytes='):].split('-'))
+                    store.ranges.append((name, start, end + 1))
+                    data = data[start:end + 1]
+                self.send_response(206 if asked else 200)
+                if asked:
+                    self.send_header('Content-Range', f'bytes {start}-{start + len(data) - 1}/{total}')
                 self.send_header('Content-Length', str(len(data)))
                 self.end_headers()
                 if body:
@@ -96,7 +106,8 @@ class VM:
         self.name = 'web'
         self.fail_power_on = False
         self.runtime = NS(powerState='poweredOn')
-        self.changed_since: set[str] = set()   # change IDs with later writes
+        self.history = {}                      # change ID: disk contents
+        self.cbt_error = False
         self.cbt_reply_length = None
         self._moId = 'vm-1'
         self.summary = NS(config=NS(uuid='uuid-1'))
@@ -104,6 +115,7 @@ class VM:
             '[ds1] web/web.vmx': b'config', self.D: b'descriptor',
             self.F: b'A' * MB + bytes(MB),
         })
+        self.history[self.change_id] = store.files[self.F]
 
     def PowerOn(self):
         if self.fail_power_on:
@@ -117,9 +129,9 @@ class VM:
 
     def write_disk(self, data: bytes):
         """Guest writes: same disk size, new contents."""
-        self.changed_since.add(self.change_id)
         self.generation += 1
         self.store.files[self.F] = data.ljust(2 * MB, b'\0')
+        self.history[self.change_id] = self.store.files[self.F]
 
     @property
     def change_id(self): return f'id/{self.generation}'
@@ -156,9 +168,14 @@ class VM:
 
     def QueryChangedDiskAreas(self, snapshot, deviceKey, startOffset, changeId):
         assert isinstance(snapshot, Snapshot)
+        if self.cbt_error:
+            raise RuntimeError('change ID is not valid')
+        block = 64 * 1024
         length = self.cbt_reply_length or 2 * MB
-        changed = changeId in self.changed_since and startOffset + length >= 2 * MB
-        return NS(startOffset=startOffset, length=length, changedArea=[1] if changed else [])
+        old, new = self.history[changeId], self.history[self.change_id]
+        return NS(startOffset=startOffset, length=length, changedArea=[
+            NS(start=o, length=block) for o in range(startOffset, startOffset + length, block)
+            if old[o:o + block] != new[o:o + block]])
 
 
 # ── SFTP server ──────────────────────────────────────────────────────────────

@@ -48,6 +48,13 @@ class Env:
 
     def folder(self, job): return self.root / 'web' / f'job_{job.id}'
     def disk(self, job): return self.folder(job) / 'web-flat.vmdk'
+    def pieces(self, job): return sorted((self.folder(job) / 'web-flat.vmdk.pieces').iterdir())
+
+    def data(self, job) -> bytes:
+        """The backed up disk, whichever way it is stored."""
+        if self.disk(job).exists():
+            return self.disk(job).read_bytes()
+        return b''.join(p.read_bytes() for p in self.pieces(job))
 
 
 @pytest.fixture(params=['local', 'ssh'])
@@ -93,7 +100,7 @@ async def env(request, tmp_path, monkeypatch):
 async def test_backup_is_complete_and_snapshot_removed(env):
     job = await env.run()
     assert job.status == JobStatus.success, job.error_message
-    assert env.disk(job).read_bytes() == env.store.files[VM.F]      # incl. trailing zeros
+    assert env.data(job) == env.store.files[VM.F]      # incl. trailing zeros
     assert sorted(os.listdir(env.folder(job))) == ['web-flat.vmdk', 'web.vmdk', 'web.vmx']
     assert job.size_bytes >= MB
     assert env.vm.snaps == []
@@ -105,20 +112,20 @@ async def test_changed_disk_of_same_size_is_copied(env, type):
     env.vm.write_disk(b'B' * MB)
     second = await env.run(type)
     assert second.status == JobStatus.success
-    assert env.disk(second).read_bytes()[:MB] == b'B' * MB
-    assert env.disk(first).read_bytes()[:MB] == b'A' * MB
+    assert env.data(second)[:MB] == b'B' * MB
+    assert env.data(first)[:MB] == b'A' * MB
 
 
 async def test_cbt_links_only_unchanged_disks_and_only_for_incrementals(env):
     await env.use_cbt()
     first = await env.run()
     same = await env.run(JobType.incremental)
-    assert os.path.samefile(env.disk(first), env.disk(same))
+    assert os.path.samefile(env.pieces(first)[0], env.pieces(same)[0])
     env.vm.write_disk(b'B' * MB)
     changed = await env.run(JobType.incremental)
-    assert env.disk(changed).read_bytes()[:MB] == b'B' * MB
+    assert env.data(changed)[:MB] == b'B' * MB
     full = await env.run(JobType.full)
-    assert not os.path.samefile(env.disk(changed), env.disk(full))
+    assert not os.path.samefile(env.pieces(changed)[0], env.pieces(full)[0])
 
 
 async def test_cbt_change_in_later_part_of_disk_is_seen(env):
@@ -127,7 +134,7 @@ async def test_cbt_change_in_later_part_of_disk_is_seen(env):
     await env.run()
     env.vm.write_disk(b'A' * MB + b'B' * MB)
     job = await env.run(JobType.incremental)
-    assert env.disk(job).read_bytes()[MB:] == b'B' * MB
+    assert env.data(job)[MB:] == b'B' * MB
 
 
 async def test_backups_made_by_the_old_code_are_never_linked(env):
@@ -139,7 +146,7 @@ async def test_backups_made_by_the_old_code_are_never_linked(env):
         await db.commit()
     second = await env.run(JobType.incremental)
     assert second.status == JobStatus.success
-    assert not os.path.samefile(env.disk(first), env.disk(second))
+    assert not os.path.samefile(env.pieces(first)[0], env.pieces(second)[0])
 
 
 async def test_cut_off_download_fails_and_cleans_up(env):
@@ -161,13 +168,14 @@ async def test_rerun_does_not_touch_older_backup_through_hardlink(env):
     first = await env.run()
     job_id = await env.add_job(JobType.incremental)
     folder = env.root / 'web' / f'job_{job_id}'
-    folder.mkdir()
-    os.link(env.disk(first), folder / 'web-flat.vmdk')      # left by an interrupted run
+    (folder / 'web-flat.vmdk.pieces').mkdir(parents=True)
+    # left by an interrupted run
+    os.link(env.pieces(first)[0], folder / 'web-flat.vmdk.pieces' / '0000000')
     env.vm.write_disk(b'B' * MB)
     job = await env.execute(job_id)
     assert job.status == JobStatus.success
-    assert env.disk(first).read_bytes()[:MB] == b'A' * MB
-    assert env.disk(job).read_bytes()[:MB] == b'B' * MB
+    assert env.data(first)[:MB] == b'A' * MB
+    assert env.data(job)[:MB] == b'B' * MB
 
 
 async def test_leftover_snapshot_is_removed(env):

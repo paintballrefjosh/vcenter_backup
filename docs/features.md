@@ -58,6 +58,21 @@ Create and manage named backup policies:
 | Full Backup Enabled    | Toggle to enable/disable full backup schedule    |
 | Full Backup Freq (days)| How often to run full backups                    |
 
+### Changed Block Tracking
+With "Changed Block Tracking" on, an incremental backup copies only the parts of each disk that changed since the previous backup. It works for local, NFS and SSH targets; on SMB every backup copies everything.
+
+- A disk is stored as a folder of 64 MB pieces, such as `web-flat.vmdk.pieces`. A backup has every piece, so it is complete by itself. Unchanged pieces are hard links to the previous backup's, and take no extra space
+- Deleting a backup never affects the others
+- If vCenter can't say for certain what changed, the whole disk is copied
+- Backups that share a piece share one copy of it. A full backup copies everything again, so keep periodic full backups on
+- To get a disk without this application, join its pieces on the backup server:
+
+```
+cd job_123/web-flat.vmdk.pieces && cat * > /somewhere/web-flat.vmdk
+```
+
+Copying a backup folder elsewhere copies the shared pieces in full, unless the tool preserves hard links (such as `rsync -H`).
+
 ### VM Assignment
 "Add VMs" on a group adds one or more VMs and queues their first full backup. VMs already in the group are not offered; VMs in another group are marked.
 

@@ -602,8 +602,8 @@ class BackupService:
             job.total_size_bytes = total_expected
             await db.commit()
 
-            # 11. An incremental may reuse disks from the previous backup, but
-            #     only where CBT proves them unchanged. Fulls copy everything.
+            # 11. An incremental may reuse data from the previous backup, but
+            #     only where CBT proves it unchanged. Fulls copy everything.
             prev_job = None
             prev_record = None
             if group.use_cbt and job.type == JobType.incremental:
@@ -632,11 +632,14 @@ class BackupService:
                 f"folder:{location}"
             )
 
+            group_uses_cbt = bool(group.use_cbt)
+
             def _copy() -> int:
                 dest = open_destination()
                 try:
                     return transfer.run_backup(
-                        source, dest, vm, snapshot_ref, disks, plan, tracker, prev_record)
+                        source, dest, vm, snapshot_ref, disks, plan, tracker, prev_record,
+                        pieces=group_uses_cbt)
                 finally:
                     dest.close()
 
@@ -658,8 +661,9 @@ class BackupService:
             snapshot_error = await self._remove_job_snapshot(server, vm, vm_id, snapshot_name)
             snapshot_exists = False
 
-            # Compare with the last backup that copied every disk
-            usual = None
+            # Compare with the last backup that copied every disk. A backup that
+            # reused data says nothing about the size of the whole.
+            size_warning = None
             if not tracker.linked_bytes:
                 usual = (await db.execute(
                     select(BackupJob.size_bytes).where(
@@ -669,8 +673,7 @@ class BackupService:
                         BackupJob.type == JobType.full,
                     ).order_by(BackupJob.end_time.desc()).limit(1)
                 )).scalar_one_or_none()
-            size_warning = _size_warning(
-                tracker.bytes_done - tracker.linked_bytes, size_bytes, usual)
+                size_warning = _size_warning(tracker.bytes_done, size_bytes, usual)
             warning = " | ".join(w for w in (size_warning, snapshot_error) if w)
 
             # 14. Mark success, unless the job was stopped in the meantime
