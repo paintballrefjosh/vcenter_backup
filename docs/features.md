@@ -57,6 +57,10 @@ Create and manage named backup policies:
 | Incremental Freq (hrs) | How often to run incremental backups             |
 | Full Backup Enabled    | Toggle to enable/disable full backup schedule    |
 | Full Backup Freq (days)| How often to run full backups                    |
+| Backup Hours           | Hours in which scheduled backups may start, in the display timezone. Backups that are running when they end continue; ones still waiting start the next day. Backups you start yourself run at any time |
+| Add New VMs            | Adds VMs that appear in vCenter from then on to this group. VMs that already existed are not added. Only one group can do this |
+
+"Back up all" backs up every VM in a group now. It copies only changes where there is a good backup to build on, and leaves out VMs that already have a backup waiting or running.
 
 ### Changed Block Tracking
 With "Changed Block Tracking" on, an incremental backup copies only the parts of each disk that changed since the previous backup. It works for local, NFS and SSH targets; on SMB every backup copies everything.

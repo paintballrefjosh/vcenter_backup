@@ -142,3 +142,19 @@ async def init_db():
             "ALTER TABLE vcenter_servers "
             "ADD COLUMN IF NOT EXISTS ca_certificate TEXT"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_groups "
+            "ADD COLUMN IF NOT EXISTS window_start INT"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_groups "
+            "ADD COLUMN IF NOT EXISTS window_end INT"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_groups "
+            "ADD COLUMN IF NOT EXISTS auto_add BOOLEAN NOT NULL DEFAULT FALSE"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs "
+            "ADD COLUMN IF NOT EXISTS scheduled BOOLEAN NOT NULL DEFAULT FALSE"
+        ))

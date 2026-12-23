@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional, List
 from datetime import datetime
 from app.models.backup import JobStatus, JobType
@@ -15,6 +15,9 @@ class BackupGroupBase(BaseModel):
     full_freq_days: int = 7
     auto_retry: bool = False
     use_cbt: bool = False
+    window_start: Optional[int] = Field(default=None, ge=0, le=23)
+    window_end: Optional[int] = Field(default=None, ge=0, le=23)
+    auto_add: bool = False
 
 
 class BackupGroupCreate(BackupGroupBase):
@@ -32,6 +35,9 @@ class BackupGroupUpdate(BaseModel):
     full_freq_days: Optional[int] = None
     auto_retry: Optional[bool] = None
     use_cbt: Optional[bool] = None
+    window_start: Optional[int] = Field(default=None, ge=0, le=23)
+    window_end: Optional[int] = Field(default=None, ge=0, le=23)
+    auto_add: Optional[bool] = None
 
 
 class BackupGroupRead(BackupGroupBase):
@@ -63,6 +69,7 @@ class BackupJobRead(BaseModel):
     verified: bool = False
     restore_vm_name: Optional[str] = None
     restore_datastore: Optional[str] = None
+    scheduled: bool = False
     stop_requested: bool = False
     restore_power_on: bool = False
     created_at: datetime

@@ -798,6 +798,7 @@ class BackupService:
                             vm_id=job.vm_id,
                             vcenter_id=job.vcenter_id,
                             status=JobStatus.pending,
+                            scheduled=job.scheduled,
                             type=job.type,
                             retry_count=1,
                         ))
@@ -834,6 +835,33 @@ class BackupService:
         await db.commit()
         await db.refresh(job)
         return job
+
+    async def run_now(self, db: AsyncSession, assignments: List[VMBackupAssignment]) -> int:
+        """
+        Back up these VMs, regardless of backup hours. Copies only changes where
+        there's a backup to build on. Leaves out VMs that already have a job
+        waiting or running. Returns how many were queued.
+        """
+        queued = 0
+        for a in assignments:
+            of_vm = (BackupJob.vm_id == a.vm_id, BackupJob.vcenter_id == a.vcenter_id)
+            active = (await db.execute(select(BackupJob).where(
+                *of_vm, BackupJob.status.in_([JobStatus.pending, JobStatus.running])))).scalars().all()
+            waiting = [j for j in active if j.status == JobStatus.pending and j.scheduled]
+            for job in waiting:
+                job.scheduled = False  # no longer waits for the backup hours
+            queued += bool(waiting)
+            if active:
+                continue
+            good = (await db.execute(select(BackupJob.id).where(
+                *of_vm, BackupJob.group_id == a.group_id, BackupJob.type != JobType.restore,
+                BackupJob.status == JobStatus.success, BackupJob.verified.is_(True)).limit(1))).first()
+            db.add(BackupJob(
+                group_id=a.group_id, vm_name=a.vm_name, vm_id=a.vm_id, vcenter_id=a.vcenter_id,
+                status=JobStatus.pending, type=JobType.incremental if good else JobType.full))
+            queued += 1
+        await db.commit()
+        return queued
 
     async def get_job_files(self, db: AsyncSession, job_id: int) -> List[dict]:
         """List files stored in a completed job's backup directory."""
@@ -941,6 +969,7 @@ class BackupService:
             raise ValueError("This job is still ending. Try again in a moment.")
         job.status = JobStatus.pending
         job.error_message = None
+        job.scheduled = False  # asked for by hand, so it needn't wait for backup hours
         job.start_time = None
         job.end_time = None
         await db.commit()

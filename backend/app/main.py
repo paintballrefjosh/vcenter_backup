@@ -1,18 +1,20 @@
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Dict
 from fastapi import FastAPI
 from sqlalchemy import select
 from app.config import settings
 from app.database import init_db, AsyncSessionLocal
 from app.models.user import User
-from app.models.backup import BackupJob, BackupGroup, VMBackupAssignment, JobStatus, JobType
+from app.models.backup import BackupJob, BackupGroup, KnownVM, VMBackupAssignment, JobStatus, JobType
+from app.models.vcenter import VCenterServer
 from app.models.settings import AlertConfig, AlertType, GeneralSetting
 from app.services.alerts import notify, resolve
 from app.services.auth import get_password_hash
 from app.services.vcenter import vcenter_service
 from app.services.backup import CANCELLED_MESSAGE, PARTIAL_RESTORE_MESSAGE, backup_service
+from app.services.schedule import get_timezone, is_due, may_start
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
 from app.routers import auth, dashboard, backups, admin, notifications, users
@@ -153,12 +155,16 @@ async def start_pending_jobs(running: Dict[int, asyncio.Task]) -> None:
         if slots <= 0:
             return
         result = await db.execute(
-            select(BackupJob.id)
+            select(BackupJob)
             .where(BackupJob.status == JobStatus.pending, BackupJob.id.not_in(list(running)))
             .order_by(BackupJob.created_at.asc(), BackupJob.id.asc())
-            .limit(slots)
         )
-        for job_id in result.scalars().all():
+        groups = {g.id: g for g in (await db.execute(select(BackupGroup))).scalars()}
+        now, tz = datetime.now(timezone.utc), await get_timezone(db)
+        # Scheduled backups wait for their group's hours, without holding a slot
+        ready = [job.id for job in result.scalars()
+                 if not job.scheduled or may_start(groups.get(job.group_id), now, tz)]
+        for job_id in ready[:slots]:
             running[job_id] = asyncio.create_task(_run_job(job_id))
 
 
@@ -191,6 +197,7 @@ async def backup_scheduler():
     - If full_backup_enabled and last full backup is older than full_freq_days → schedule full.
     - Otherwise if last successful backup (any non-restore type) is older than
       incremental_freq_hours → schedule incremental.
+    - Nothing is scheduled outside the group's backup hours, if it has any.
     """
     while True:
         await asyncio.sleep(60)
@@ -199,6 +206,7 @@ async def backup_scheduler():
                 assignments_result = await db.execute(select(VMBackupAssignment))
                 assignments = assignments_result.scalars().all()
 
+                tz = await get_timezone(db)
                 new_jobs = []
                 for assignment in assignments:
                     group_result = await db.execute(
@@ -241,14 +249,6 @@ async def backup_scheduler():
                             if now - failed_at < cooldown:
                                 continue
 
-                    def _age_hours(dt) -> float:
-                        """Hours since dt, treating naive datetimes as UTC."""
-                        if dt is None:
-                            return float('inf')
-                        if dt.tzinfo is not None:
-                            dt = dt.replace(tzinfo=None)
-                        return (now - dt).total_seconds() / 3600
-
                     # Last successful full backup for this VM+group
                     last_full_result = await db.execute(
                         select(BackupJob).where(
@@ -271,21 +271,18 @@ async def backup_scheduler():
                     )
                     last_any = last_any_result.scalar_one_or_none()
 
-                    job_type = None
+                    def due(last, every):
+                        return is_due(group, last, every, now.replace(tzinfo=timezone.utc), tz)
 
+                    job_type = None
                     if last_any is None:
                         # No successful backup ever — start with a full
+                        if due(None, timedelta()):
+                            job_type = JobType.full
+                    elif group.full_backup_enabled and due(last_full, timedelta(days=group.full_freq_days)):
                         job_type = JobType.full
-                    elif group.full_backup_enabled:
-                        if last_full is None:
-                            # Full backups are enabled but none exist yet
-                            job_type = JobType.full
-                        elif _age_hours(last_full.end_time) >= group.full_freq_days * 24:
-                            job_type = JobType.full
-
-                    if job_type is None:
-                        if _age_hours(last_any.end_time) >= group.incremental_freq_hours:
-                            job_type = JobType.incremental
+                    elif due(last_any, timedelta(hours=group.incremental_freq_hours)):
+                        job_type = JobType.incremental
 
                     if job_type:
                         new_job = BackupJob(
@@ -295,6 +292,7 @@ async def backup_scheduler():
                             vcenter_id=assignment.vcenter_id,
                             status=JobStatus.pending,
                             type=job_type,
+                            scheduled=True,
                         )
                         db.add(new_job)
                         new_jobs.append(f"{job_type.value}:{assignment.vm_name}")
@@ -313,6 +311,45 @@ async def backup_scheduler():
 
         except Exception as e:
             print(f"Backup scheduler error: {e}")
+
+
+async def add_new_vms() -> None:
+    """
+    Add VMs that weren't in vCenter before to the group that takes new VMs. The
+    first look at a vCenter only records what is there.
+    """
+    async with AsyncSessionLocal() as db:
+        servers = (await db.execute(
+            select(VCenterServer).where(VCenterServer.is_active.is_(True)))).scalars().all()
+        for server in servers:
+            vms = {vm.vm_id: vm for vm in await vcenter_service.get_vms(server)
+                   if not vm.is_template and not vm.name.startswith("vCLS")}
+            known = set((await db.execute(
+                select(KnownVM.vm_id).where(KnownVM.vcenter_id == server.id))).scalars())
+            new = [vm for vm_id, vm in vms.items() if vm_id not in known]
+            if not new:
+                continue
+            db.add_all(KnownVM(vcenter_id=server.id, vm_id=vm.vm_id) for vm in new)
+            group = (await db.execute(
+                select(BackupGroup).where(BackupGroup.auto_add.is_(True)).limit(1))).scalar_one_or_none()
+            if known and group:
+                assigned = set((await db.execute(select(VMBackupAssignment.vm_id).where(
+                    VMBackupAssignment.vcenter_id == server.id))).scalars())
+                for vm in new:
+                    if vm.vm_id not in assigned:
+                        db.add(VMBackupAssignment(
+                            vm_id=vm.vm_id, vm_name=vm.name, vcenter_id=server.id, group_id=group.id))
+                        print(f"New VM {vm.name} added to group {group.name}")
+            await db.commit()
+
+
+async def new_vm_watcher():
+    while True:
+        try:
+            await add_new_vms()
+        except Exception as e:
+            print(f"New VM check error: {e}")
+        await asyncio.sleep(300)
 
 
 async def reset_stuck_jobs():
@@ -354,12 +391,14 @@ async def lifespan(app: FastAPI):
     poller_task = asyncio.create_task(background_poller())
     executor_task = asyncio.create_task(job_executor())
     scheduler_task = asyncio.create_task(backup_scheduler())
+    new_vm_task = asyncio.create_task(new_vm_watcher())
     yield
     # Shutdown
     poller_task.cancel()
     executor_task.cancel()
     scheduler_task.cancel()
-    for task in (poller_task, executor_task, scheduler_task):
+    new_vm_task.cancel()
+    for task in (poller_task, executor_task, scheduler_task, new_vm_task):
         try:
             await task
         except asyncio.CancelledError:

@@ -53,3 +53,4 @@ class VMInfo(BaseModel):
     cpu_count: int
     vcenter_id: int
     vcenter_name: str
+    is_template: bool = False

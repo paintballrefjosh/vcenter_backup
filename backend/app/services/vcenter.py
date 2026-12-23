@@ -147,6 +147,7 @@ class VCenterService:
                     cpu_count=config.numCpu or 0,
                     vcenter_id=server.id,
                     vcenter_name=server.name,
+                    is_template=bool(config.template),
                 ))
             except Exception:
                 continue

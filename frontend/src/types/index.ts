@@ -79,6 +79,9 @@ export interface BackupGroup {
   full_freq_days: number;
   auto_retry: boolean;
   use_cbt: boolean;
+  window_start: number | null;
+  window_end: number | null;
+  auto_add: boolean;
   created_at: string;
 }
 
@@ -93,6 +96,9 @@ export interface BackupGroupCreate {
   full_freq_days: number;
   auto_retry: boolean;
   use_cbt: boolean;
+  window_start: number | null;
+  window_end: number | null;
+  auto_add: boolean;
 }
 
 export interface BackupJob {
@@ -235,6 +241,7 @@ export interface VMHealth {
     total_size_bytes: number;
     error_message: string | null;
     stop_requested: boolean;
+    waiting_for_hours: boolean;
   } | null;
 }
 
