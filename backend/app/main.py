@@ -1,9 +1,9 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Set
+from typing import Dict, Set
 from fastapi import FastAPI
-from sqlalchemy import select, func
+from sqlalchemy import select
 from app.config import settings
 from app.database import init_db, AsyncSessionLocal
 from app.models.user import User
@@ -90,63 +90,71 @@ async def background_poller():
             print(f"Background poller error: {e}")
 
 
+async def _run_job(job_id: int):
+    try:
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
+            job = result.scalar_one_or_none()
+            is_restore = job and job.type == JobType.restore
+        async with AsyncSessionLocal() as db:
+            if is_restore:
+                await backup_service.execute_restore(db, job_id)
+            else:
+                await backup_service.execute_job(db, job_id)
+        async with AsyncSessionLocal() as db:
+            overview = await backup_service.get_jobs_overview(db)
+        await backup_manager.broadcast(
+            "backup_status",
+            {"overview": overview.model_dump(mode="json")},
+        )
+    except Exception as e:
+        print(f"Job executor error for job {job_id}: {e}")
+
+
+async def start_pending_jobs(running: Dict[int, asyncio.Task]) -> None:
+    """
+    Start pending jobs while there are free slots, without waiting for any to
+    finish: a copy can take many hours and must not hold up other VMs.
+    """
+    for job_id in [i for i, task in running.items() if task.done()]:
+        del running[job_id]
+
+    async with AsyncSessionLocal() as db:
+        setting_result = await db.execute(
+            select(GeneralSetting).where(GeneralSetting.key == "max_concurrent_jobs")
+        )
+        setting = setting_result.scalar_one_or_none()
+        max_concurrent = int(setting.value) if setting and setting.value else 2
+        # Counts stopped jobs too, until their copy has really ended.
+        slots = max_concurrent - len(running)
+        if slots <= 0:
+            return
+        result = await db.execute(
+            select(BackupJob.id)
+            .where(BackupJob.status == JobStatus.pending, BackupJob.id.not_in(list(running)))
+            .order_by(BackupJob.created_at.asc(), BackupJob.id.asc())
+            .limit(slots)
+        )
+        for job_id in result.scalars().all():
+            running[job_id] = asyncio.create_task(_run_job(job_id))
+
+
 async def job_executor():
     """
     Pick up pending BackupJobs and execute them concurrently up to
     the max_concurrent_jobs general setting (default 2).
     """
-    async def _run_job(job_id: int):
-        try:
-            async with AsyncSessionLocal() as db:
-                result = await db.execute(select(BackupJob).where(BackupJob.id == job_id))
-                job = result.scalar_one_or_none()
-                is_restore = job and job.type == JobType.restore
-            async with AsyncSessionLocal() as db:
-                if is_restore:
-                    await backup_service.execute_restore(db, job_id)
-                else:
-                    await backup_service.execute_job(db, job_id)
-            async with AsyncSessionLocal() as db:
-                overview = await backup_service.get_jobs_overview(db)
-            await backup_manager.broadcast(
-                "backup_status",
-                {"overview": overview.model_dump(mode="json")},
-            )
-        except Exception as e:
-            print(f"Job executor error for job {job_id}: {e}")
-
-    while True:
-        await asyncio.sleep(10)
-        try:
-            async with AsyncSessionLocal() as db:
-                # Read max concurrency setting
-                setting_result = await db.execute(
-                    select(GeneralSetting).where(GeneralSetting.key == "max_concurrent_jobs")
-                )
-                setting = setting_result.scalar_one_or_none()
-                max_concurrent = int(setting.value) if setting and setting.value else 2
-
-                # How many slots are available?
-                running_count_result = await db.execute(
-                    select(func.count(BackupJob.id)).where(BackupJob.status == JobStatus.running)
-                )
-                running_count = running_count_result.scalar() or 0
-                slots = max(0, max_concurrent - running_count)
-                if slots == 0:
-                    continue
-
-                result = await db.execute(
-                    select(BackupJob)
-                    .where(BackupJob.status == JobStatus.pending)
-                    .order_by(BackupJob.created_at.asc())
-                    .limit(slots)
-                )
-                pending_jobs = result.scalars().all()
-
-            if pending_jobs:
-                await asyncio.gather(*[_run_job(job.id) for job in pending_jobs])
-        except Exception as e:
-            print(f"Job executor loop error: {e}")
+    running: Dict[int, asyncio.Task] = {}
+    try:
+        while True:
+            await asyncio.sleep(10)
+            try:
+                await start_pending_jobs(running)
+            except Exception as e:
+                print(f"Job executor loop error: {e}")
+    finally:
+        for task in running.values():
+            task.cancel()
 
 
 async def backup_scheduler():
