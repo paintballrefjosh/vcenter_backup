@@ -103,7 +103,7 @@ Open `http://<your-server-ip>` in a browser.
 
 ```bash
 # Pull latest code
-git pull origin main
+git pull origin master
 
 # Rebuild and restart services (zero-downtime for DB)
 docker compose up -d --build --remove-orphans
