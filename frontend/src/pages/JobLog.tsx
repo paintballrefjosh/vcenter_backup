@@ -5,6 +5,7 @@ import { useSearchParams } from 'react-router-dom';
 import api from '../services/api';
 import { RefreshCw, AlertCircle, WifiOff, Loader2, OctagonX, Trash2, RotateCcw, Minimize2, HardDriveDownload, Search, X, Download, FolderOpen, File } from 'lucide-react';
 import Toast from '../components/UI/Toast';
+import RestoreModal from '../components/Backups/RestoreModal';
 import { formatDateTime } from '../utils/format';
 import { useTimezone } from '../context/TimezoneContext';
 import { useAuth } from '../hooks/useAuth';
@@ -117,9 +118,6 @@ export default function JobLog() {
   const PAGE_SIZE = 100;
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
   const [restoreConfirm, setRestoreConfirm] = useState<BackupJob | null>(null);
-  const [restoreAltVm, setRestoreAltVm] = useState('');
-  const [restorePowerOn, setRestorePowerOn] = useState(false);
-  const [restoreOldOk, setRestoreOldOk] = useState(false);
   const [filesBrowse, setFilesBrowse] = useState<{ job: BackupJob; files: BackupFileEntry[] | null } | null>(null);
   const [filesLoading, setFilesLoading] = useState(false);
   const { timezone } = useTimezone();
@@ -224,30 +222,6 @@ export default function JobLog() {
       });
     } catch (e: unknown) {
       const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? 'Compaction failed';
-      setToast({ message: msg, type: 'error' });
-    } finally {
-      clearJobAction(job.id);
-    }
-  };
-
-  const handleRestore = async (job: BackupJob) => {
-    const altVm = restoreAltVm.trim();
-    setRestoreConfirm(null);
-    setRestoreAltVm('');
-    setRestoreOldOk(false);
-    setRestorePowerOn(false);
-    setJobAction(job.id, 'restore');
-    try {
-      await api.post<BackupJob>(`/backups/jobs/${job.id}/restore`, {
-        restore_vm_name: altVm || null,
-        allow_unverified: restoreOldOk,
-        power_on: restorePowerOn,
-      });
-      const target = altVm || job.vm_name;
-      setToast({ message: `Restore job queued for ${target}`, type: 'success' });
-      await fetchJobs();
-    } catch (e: unknown) {
-      const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? 'Restore failed';
       setToast({ message: msg, type: 'error' });
     } finally {
       clearJobAction(job.id);
@@ -369,81 +343,16 @@ export default function JobLog() {
     <div className="space-y-6">
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
 
-      {/* Restore confirmation modal */}
       {restoreConfirm && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm">
-          <div className="bg-gray-900 border border-gray-700 rounded-xl p-6 max-w-md w-full mx-4 shadow-2xl">
-            <div className="flex items-start gap-3 mb-4">
-              <HardDriveDownload className="w-6 h-6 text-teal-400 shrink-0 mt-0.5" />
-              <div>
-                <h2 className="text-white font-semibold text-base">Restore VM from Backup?</h2>
-                <p className="text-gray-400 text-sm mt-1">
-                  Restoring <span className="text-white font-medium">{restoreConfirm.vm_name}</span> from job #{restoreConfirm.id}.
-                </p>
-              </div>
-            </div>
-            <div className="bg-red-950/40 border border-red-800/50 rounded-lg p-3 mb-4 text-sm text-red-300">
-              <strong className="text-red-400">Warning:</strong> The target VM will be powered off and its disk contents will be <strong>permanently overwritten</strong>. This cannot be undone.
-            </div>
-            <div className="space-y-3 mb-5">
-              <div>
-                <label className="label">Alternate VM Name <span className="text-gray-600 font-normal">(optional)</span></label>
-                <input
-                  className="input"
-                  placeholder={restoreConfirm.vm_name}
-                  value={restoreAltVm}
-                  onChange={(e) => setRestoreAltVm(e.target.value)}
-                />
-                <p className="text-xs text-gray-500 mt-1">Leave blank to restore to the original VM.</p>
-              </div>
-              <label className="flex items-start gap-2 text-sm text-gray-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="mt-1"
-                  checked={restorePowerOn}
-                  onChange={(e) => setRestorePowerOn(e.target.checked)}
-                />
-                <span>
-                  Power on the VM when the restore finishes
-                  {restoreAltVm.trim() && (
-                    <span className="block text-xs text-amber-300 mt-0.5">
-                      The restored VM will use the original's IP address and hostname. Make sure they can't conflict.
-                    </span>
-                  )}
-                </span>
-              </label>
-              {!restoreConfirm.verified && (
-                <label className="flex items-start gap-2 p-3 rounded-lg bg-amber-950/30 border border-amber-800/40 text-xs text-amber-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5"
-                    checked={restoreOldOk}
-                    onChange={(e) => setRestoreOldOk(e.target.checked)}
-                  />
-                  <span>
-                    This backup was made before backups were verified. Its disks may be much older
-                    than its date, and restoring it could roll the VM back months. Restore it anyway.
-                  </span>
-                </label>
-              )}
-            </div>
-            <div className="flex gap-3 justify-end">
-              <button
-                onClick={() => { setRestoreConfirm(null); setRestoreAltVm(''); setRestoreOldOk(false); setRestorePowerOn(false); }}
-                className="px-4 py-2 text-sm rounded-lg bg-gray-800 text-gray-300 hover:bg-gray-700 transition-colors"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={() => handleRestore(restoreConfirm)}
-                disabled={!restoreConfirm.verified && !restoreOldOk}
-                className="disabled:opacity-40 disabled:cursor-not-allowed px-4 py-2 text-sm rounded-lg bg-teal-700 text-white hover:bg-teal-600 transition-colors font-medium"
-              >
-                Restore VM
-              </button>
-            </div>
-          </div>
-        </div>
+        <RestoreModal
+          job={restoreConfirm}
+          onClose={() => setRestoreConfirm(null)}
+          onQueued={(target) => {
+            setRestoreConfirm(null);
+            setToast({ message: `Restore job queued for ${target}`, type: 'success' });
+            fetchJobs(vmSearch.trim() || undefined);
+          }}
+        />
       )}
       {/* File browser modal */}
       {filesBrowse && (
@@ -786,10 +695,7 @@ export default function JobLog() {
                                 title="Restore VM from this backup"
                                 className="p-1.5 rounded text-gray-500 hover:text-teal-400 hover:bg-teal-900/20 transition-colors disabled:opacity-40"
                               >
-                                {busy === 'restore'
-                                  ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                  : <HardDriveDownload className="w-3.5 h-3.5" />
-                                }
+                                <HardDriveDownload className="w-3.5 h-3.5" />
                               </button>
                             )}
                             {isAdmin && !isActive && (
