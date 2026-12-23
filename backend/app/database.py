@@ -115,3 +115,8 @@ async def init_db():
             "ALTER TABLE backup_jobs "
             "ADD COLUMN IF NOT EXISTS restore_power_on BOOLEAN NOT NULL DEFAULT FALSE"
         ))
+        # Databases created before restores existed reject type='restore'
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_jobs MODIFY COLUMN type "
+            "ENUM('full','incremental','restore') NOT NULL"
+        ))
