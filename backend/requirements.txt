@@ -1,0 +1,23 @@
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+sqlalchemy[asyncio]==2.0.31
+aiomysql==0.2.0
+# Pin PyMySQL to the 1.1.x line: aiomysql 0.2.0 leaves it unpinned, and the 2.x
+# line changed Connection.ping()'s signature, which SQLAlchemy's aiomysql
+# adapter can't introspect (breaks pool_pre_ping at startup).
+pymysql==1.1.1
+alembic==1.13.1
+pydantic==2.7.1
+pydantic-settings==2.2.1
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+python-multipart==0.0.9
+cryptography==42.0.7
+pyVmomi==8.0.3.0.1
+httpx==0.27.0
+websockets==12.0
+asyncio==3.4.3
+python-dotenv==1.0.1
+pysmb==1.2.9.1
+paramiko==3.4.0
