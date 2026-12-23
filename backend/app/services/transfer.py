@@ -571,6 +571,8 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
             if size > 0 and dest.link_previous(item.filename, size):
                 disk_bytes[item.device_key] += size
                 on_bytes(size)
+                if tracker:
+                    tracker.linked_bytes += size
                 continue
         try:
             size, written = _copy_file(source, dest, item, on_bytes)

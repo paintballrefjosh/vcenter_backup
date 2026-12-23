@@ -1,24 +1,64 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
-from typing import Dict, Set
+from typing import Dict
 from fastapi import FastAPI
 from sqlalchemy import select
 from app.config import settings
 from app.database import init_db, AsyncSessionLocal
 from app.models.user import User
 from app.models.backup import BackupJob, BackupGroup, VMBackupAssignment, JobStatus, JobType
-from app.models.settings import GeneralSetting
+from app.models.settings import AlertConfig, AlertType, GeneralSetting
+from app.services.alerts import notify, resolve
 from app.services.auth import get_password_hash
 from app.services.vcenter import vcenter_service
 from app.services.backup import backup_service
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
-from app.routers import auth, dashboard, backups, admin, users
+from app.routers import auth, dashboard, backups, admin, notifications, users
 
-# Track which storage targets have already fired a storage_warning alert.
-# Cleared when utilization drops below the lower threshold (hysteresis).
-_storage_warned: Set[int] = set()
+class ConditionTracker:
+    """Reports a problem once it has been seen on two polls in a row, and when it ends."""
+    def __init__(self):
+        self._seen: Dict[str, int] = {}
+
+    async def update(self, key: str, bad: bool, alert_type: AlertType,
+                     title: str, body: str, resolved: str) -> None:
+        if bad:
+            self._seen[key] = self._seen.get(key, 0) + 1
+            if self._seen[key] == 2:
+                await notify(alert_type, title, body, key=key)
+        elif self._seen.get(key) != 0:  # was bad, or first look since a restart
+            self._seen[key] = 0
+            await resolve(key, alert_type, resolved, "The problem reported earlier is over.")
+
+
+async def check_conditions(tracker: ConditionTracker, db, connections, targets) -> None:
+    for c in connections:
+        await tracker.update(
+            f"vcenter:{c.id}", c.status != "connected", AlertType.vcenter_disconnected,
+            f"vCenter unreachable: {c.name}",
+            f"Can't connect to {c.host}. Backups of its VMs will fail until this is fixed.",
+            f"vCenter reachable again: {c.name}")
+
+    config = (await db.execute(
+        select(AlertConfig).where(AlertConfig.type == AlertType.storage_warning)
+    )).scalar_one_or_none()
+    limit = config.threshold_percent if config else 80.0
+    for t in targets:
+        await tracker.update(
+            f"target:{t.id}", bool(t.validation_error), AlertType.storage_warning,
+            f"Backup target unavailable: {t.name}",
+            f"{t.validation_error}. Backups to it will fail until this is fixed.",
+            f"Backup target available again: {t.name}")
+        # Between the two limits nothing changes, so it can't flap
+        used = t.utilization_percent
+        if t.total_bytes and (used >= limit or used < limit - 5):
+            await tracker.update(
+                f"storage:{t.id}", used >= limit, AlertType.storage_warning,
+                f"Storage almost full: {t.name}",
+                f"{used:.0f}% used, {(t.total_bytes - t.used_bytes) / 1024 ** 4:.1f} TB free.",
+                f"Storage has space again: {t.name}")
 
 
 async def create_default_admin():
@@ -47,6 +87,7 @@ async def background_poller():
          their is_active / validation_error status in the database.
       3. Broadcast the refreshed dashboard payload to all connected clients.
     """
+    conditions = ConditionTracker()
     while True:
         await asyncio.sleep(settings.VCENTER_POLL_INTERVAL)
         try:
@@ -56,25 +97,7 @@ async def background_poller():
                 # Validate targets and persist results before broadcasting
                 targets = await storage_service.check_and_update_all_targets(db)
 
-                # Fire storage_warning alerts for targets above threshold
-                WARN_PCT = 80.0
-                CLEAR_PCT = 70.0
-                for t in targets:
-                    if t.utilization_percent >= WARN_PCT and t.id not in _storage_warned:
-                        _storage_warned.add(t.id)
-                        try:
-                            from app.services.alerts import fire_alert
-                            from app.models.settings import AlertType
-                            await fire_alert(
-                                db, AlertType.storage_warning,
-                                f"Storage warning: {t.name}",
-                                f"Target '{t.name}' is at {t.utilization_percent:.1f}% capacity "
-                                f"({t.used_bytes // (1024**3)} GB used of {t.total_bytes // (1024**3)} GB).",
-                            )
-                        except Exception as ae:
-                            print(f"Storage alert error: {ae}")
-                    elif t.utilization_percent < CLEAR_PCT and t.id in _storage_warned:
-                        _storage_warned.discard(t.id)
+                await check_conditions(conditions, db, connections, targets)
 
                 bandwidth = backup_service.get_bandwidth_metrics()
                 await dashboard_manager.broadcast(
@@ -340,6 +363,7 @@ app.include_router(dashboard.router)
 app.include_router(backups.router)
 app.include_router(admin.router)
 app.include_router(users.router)
+app.include_router(notifications.router)
 
 
 @app.get("/health")

@@ -188,6 +188,18 @@ export interface AlertConfig {
   threshold_percent: number;
 }
 
+export interface NotificationList {
+  unread: number;
+  items: {
+    id: number;
+    level: 'error' | 'warning' | 'info';
+    title: string;
+    body: string;
+    count: number;
+    created_at: string;
+  }[];
+}
+
 // ---- WebSocket ----
 export interface WsMessage<T = unknown> {
   type: string;

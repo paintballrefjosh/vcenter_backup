@@ -124,3 +124,13 @@ async def init_db():
             "ALTER TABLE users "
             "ADD COLUMN IF NOT EXISTS token_version INT NOT NULL DEFAULT 0"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE users "
+            "ADD COLUMN IF NOT EXISTS notifications_read_id INT NOT NULL DEFAULT 0"
+        ))
+        # One row per alert type; the settings page edits these
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO alert_configs (type, enabled, threshold_percent) VALUES "
+            "('backup_complete', FALSE, 80), ('backup_failed', TRUE, 80), "
+            "('storage_warning', TRUE, 80), ('vcenter_disconnected', TRUE, 80)"
+        ))

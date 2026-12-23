@@ -494,10 +494,45 @@ Update an alert configuration.
 
 ---
 
+### POST /api/admin/alerts/{id}/test
+Send a test message to the alert's email addresses and webhook.
+
+**Response 204:** Sent. **Response 400:** Nothing to send to, or the delivery error.
+
+---
+
 ### DELETE /api/admin/alerts/{id}
 Delete an alert configuration.
 
 **Response 204:** No content.
+
+---
+
+## Notifications
+
+### GET /api/notifications
+The 30 latest notifications and how many the current user hasn't read.
+
+```json
+{
+  "unread": 1,
+  "items": [
+    {
+      "id": 12,
+      "level": "error",
+      "title": "Backup failed: web-server-01",
+      "body": "...",
+      "count": 3,
+      "created_at": "2024-01-01T02:30:00"
+    }
+  ]
+}
+```
+
+`level` is `error`, `warning` or `info`. A repeating problem is one entry with a higher `count`.
+
+### POST /api/notifications/read
+Mark notifications as read for the current user: `{"up_to_id": 12}`. **Response 204.**
 
 ---
 

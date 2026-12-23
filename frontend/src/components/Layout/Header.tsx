@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import { Bell, LogOut, User, ChevronDown } from 'lucide-react';
+import { LogOut, ChevronDown } from 'lucide-react';
 import { useAuth } from '../../hooks/useAuth';
+import NotificationBell from './NotificationBell';
 
 export default function Header() {
   const { user, logout } = useAuth();
@@ -13,11 +14,7 @@ export default function Header() {
       </div>
 
       <div className="flex items-center gap-4">
-        {/* Notifications bell */}
-        <button className="relative p-2 text-gray-400 hover:text-gray-100 rounded-lg hover:bg-gray-800 transition-colors">
-          <Bell className="w-5 h-5" />
-          <span className="absolute top-1 right-1 w-2 h-2 bg-red-500 rounded-full" />
-        </button>
+        <NotificationBell />
 
         {/* User menu */}
         <div className="relative">

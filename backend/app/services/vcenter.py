@@ -62,12 +62,25 @@ class VCenterService:
             except Exception:
                 pass
 
+    async def _live_connection(self, server: VCenterServer) -> Optional[Any]:
+        """The cached connection if vCenter still answers on it, else a new one."""
+        si = self._connections.get(server.id)
+        if si:
+            try:
+                loop = asyncio.get_running_loop()
+                await asyncio.wait_for(loop.run_in_executor(None, si.CurrentTime), 15)
+                return si
+            except Exception:
+                # Expired session or vCenter is down; a running job may have
+                # replaced the connection in the meantime, so only drop this one
+                if self._connections.get(server.id) is si:
+                    del self._connections[server.id]
+        return await self.connect(server)
+
     async def get_vms(self, server: VCenterServer) -> List[VMInfo]:
         if not PYVMOMI_AVAILABLE:
             return []
-        si = self._connections.get(server.id)
-        if not si:
-            si = await self.connect(server)
+        si = await self._live_connection(server)
         if not si:
             return []
         try:
@@ -114,9 +127,7 @@ class VCenterService:
                 last_connected=server.last_connected,
             )
         start = time.monotonic()
-        si = self._connections.get(server.id)
-        if not si:
-            si = await self.connect(server)
+        si = await self._live_connection(server)
         if si:
             latency_ms = (time.monotonic() - start) * 1000
             return VCenterStatus(
@@ -143,6 +154,9 @@ class VCenterService:
         for server in servers:
             status = await self.get_connection_status(server)
             statuses.append(status)
+            if status.status == "connected":
+                server.last_connected = status.last_connected
+        await db.commit()
         return statuses
 
 

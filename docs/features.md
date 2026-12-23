@@ -100,6 +100,8 @@ Configure VMware vCenter connections:
 - Active/inactive toggle
 
 ### Alerts & Notifications
+Problems appear under the bell in the header, with an unread count for each user. A problem that repeats stays one entry, and is emailed at most once a day until it is resolved. A backup that holds far less data than expected is kept, but reported as needing a check.
+
 Toggle-based configuration for four alert types:
 
 | Alert Type            | Trigger                                    |

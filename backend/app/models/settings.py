@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Boolean, BigInteger, Float, Enum
+from sqlalchemy import Column, Integer, String, Boolean, BigInteger, DateTime, Float, Enum, Text
 from app.database import Base
 import enum
 
@@ -52,3 +52,19 @@ class AlertConfig(Base):
     email_recipients = Column(String(1024), nullable=True)
     webhook_url = Column(String(512), nullable=True)
     threshold_percent = Column(Float, default=80.0, nullable=False)
+
+
+class Notification(Base):
+    """An entry in the bell menu, shared by all users."""
+    __tablename__ = "notifications"
+
+    id = Column(Integer, primary_key=True)
+    # Identifies an ongoing problem, so repeats update one entry instead of
+    # piling up. Cleared once the problem is resolved.
+    key = Column(String(255), nullable=True, index=True)
+    level = Column(String(16), nullable=False)  # error / warning / info
+    title = Column(String(255), nullable=False)
+    body = Column(Text, nullable=False)
+    count = Column(Integer, default=1, nullable=False)
+    created_at = Column(DateTime, nullable=False)  # UTC, of the latest occurrence
+    last_sent_at = Column(DateTime, nullable=True)  # UTC, last email/webhook

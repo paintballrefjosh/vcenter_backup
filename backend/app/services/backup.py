@@ -12,12 +12,13 @@ from sqlalchemy import select, func, delete, update
 from app.database import AsyncSessionLocal
 from app.models.backup import BackupJob, BackupGroup, VMBackupAssignment, JobStatus, JobType
 from app.models.vcenter import VCenterServer
-from app.models.settings import BackupTarget, TargetType
+from app.models.settings import AlertType, BackupTarget, TargetType
 from app.schemas.backup import BackupOverview, BackupJobRead, TriggerBackupRequest
 from app.services.storage import (
     _smb_connect, decrypt_value, _ssh_connect, _sftp_rm_recursive,
 )
 from app.services import transfer
+from app.services.alerts import notify, resolve
 
 try:
     from pyVmomi import vim
@@ -80,11 +81,12 @@ def _compact_file_sync(filepath: str) -> int:
 
 class ProgressTracker:
     """Thread-safe-enough byte counter shared between executor threads and the async loop."""
-    __slots__ = ("bytes_done", "total_bytes")
+    __slots__ = ("bytes_done", "total_bytes", "linked_bytes")
 
     def __init__(self, total_bytes: int = 0):
         self.bytes_done: int = 0
         self.total_bytes: int = total_bytes
+        self.linked_bytes: int = 0  # reused from the previous backup, not copied
 
 
 # ── pyVmomi synchronous helpers (called via run_in_executor) ──────────────────
@@ -313,6 +315,22 @@ async def _keep_session_alive(si) -> None:
             await loop.run_in_executor(None, si.CurrentTime)
         except Exception as e:
             print(f"vCenter keep-alive failed: {e}")
+
+
+def _size_warning(copied: int, written: int, usual: Optional[int]) -> Optional[str]:
+    """
+    Spot a backup that holds far less data than it should.
+    copied: size of the disks read, written: what was left after skipping empty
+    blocks, usual: the same for the VM's previous full copy, if comparable.
+    """
+    gib = 1024 ** 3
+    if copied >= gib and written < copied * 0.01:
+        return (f"Only {written / gib:.2f} GB of data was found on {copied / gib:.1f} GB of disks. "
+                "Check that this VM's disks are really this empty.")
+    if usual and usual >= gib and written < usual / 2:
+        return (f"This backup holds {written / gib:.1f} GB, less than half of the previous "
+                f"full copy ({usual / gib:.1f} GB).")
+    return None
 
 
 class BackupService:
@@ -640,6 +658,21 @@ class BackupService:
             snapshot_error = await self._remove_job_snapshot(server, vm, vm_id, snapshot_name)
             snapshot_exists = False
 
+            # Compare with the last backup that copied every disk
+            usual = None
+            if not tracker.linked_bytes:
+                usual = (await db.execute(
+                    select(BackupJob.size_bytes).where(
+                        BackupJob.vm_id == vm_id,
+                        BackupJob.status == JobStatus.success,
+                        BackupJob.verified == True,  # noqa: E712
+                        BackupJob.type == JobType.full,
+                    ).order_by(BackupJob.end_time.desc()).limit(1)
+                )).scalar_one_or_none()
+            size_warning = _size_warning(
+                tracker.bytes_done - tracker.linked_bytes, size_bytes, usual)
+            warning = " | ".join(w for w in (size_warning, snapshot_error) if w)
+
             # 14. Mark success, unless the job was stopped in the meantime
             await db.refresh(job)
             if job.status != JobStatus.running:
@@ -647,7 +680,7 @@ class BackupService:
             job.status = JobStatus.success
             job.end_time = datetime.now(timezone.utc)
             job.size_bytes = size_bytes
-            job.error_message = f"Warning: {snapshot_error}"[:1024] if snapshot_error else None
+            job.error_message = f"Warning: {warning}"[:1024] if warning else None
             job.progress_message = None
             job.speed_samples = None
             cbt_record = transfer.build_cbt_record(disks) if group.use_cbt else None
@@ -687,12 +720,11 @@ class BackupService:
                 job.error_message = error[:1024]
                 job.end_time = datetime.now(timezone.utc)
                 await db.commit()
-                from app.services.alerts import fire_alert
-                from app.models.settings import AlertType
-                await fire_alert(
-                    db, AlertType.backup_failed,
-                    f"Backup Failed: {job.vm_name}",
-                    f"Job #{job.id} ({job.type.value}) failed at step:\n{job.progress_message or 'unknown'}\n\nError: {error[:512]}",
+                await notify(
+                    AlertType.backup_failed, f"Backup failed: {job.vm_name}",
+                    f"{error[:512]}\n\nJob #{job.id} ({job.type.value}), while: "
+                    f"{(job.progress_message or 'starting').splitlines()[0]}",
+                    key=f"backup-failed:{vm_id}",
                 )
                 # Auto-retry: create a new pending job if group.auto_retry and first attempt
                 if job.retry_count < 1:
@@ -716,17 +748,15 @@ class BackupService:
                 print(f"Failed to record job failure for job {job_id}: {inner_e}")
             return
 
-        # Outside the try: an alert problem must not undo a finished backup.
-        try:
-            from app.services.alerts import fire_alert
-            from app.models.settings import AlertType
-            body = (f"Job #{job.id} ({job.type.value}) completed successfully.\n"
-                    f"Written: {size_bytes / 1073741824:.1f} GB")
-            if snapshot_error:
-                body += f"\n\nWarning: {snapshot_error}"
-            await fire_alert(db, AlertType.backup_complete, f"Backup Complete: {job.vm_name}", body)
-        except Exception as alert_err:
-            print(f"Completion alert failed for job {job_id}: {alert_err}")
+        await resolve(f"backup-failed:{vm_id}")
+        summary = (f"Job #{job.id} ({job.type.value}) completed. "
+                   f"Written: {size_bytes / 1073741824:.1f} GB")
+        await notify(AlertType.backup_complete, f"Backup complete: {job.vm_name}", summary)
+        if warning:
+            await notify(AlertType.backup_failed, f"Backup needs checking: {job.vm_name}",
+                         f"{warning}\n\n{summary}", key=f"backup-warning:{vm_id}", level="warning")
+        else:
+            await resolve(f"backup-warning:{vm_id}")
 
     async def trigger_backup(
         self, db: AsyncSession, request: TriggerBackupRequest,
@@ -1066,6 +1096,7 @@ class BackupService:
             if job.status != JobStatus.running:
                 raise JobCancelled()
 
+        vm_label = job.restore_vm_name or job.vm_name
         overwriting = False
         loop = asyncio.get_event_loop()
         try:
@@ -1201,6 +1232,8 @@ class BackupService:
                     .values(status=JobStatus.failed, error_message=error[:1024],
                             end_time=datetime.now(timezone.utc)))
                 await db.commit()
+                await notify(AlertType.backup_failed, f"Restore failed: {vm_label}",
+                             f"{error}\n\nJob #{job_id}")
             except Exception as inner_e:
                 print(f"Failed to record restore failure for job {job_id}: {inner_e}")
 

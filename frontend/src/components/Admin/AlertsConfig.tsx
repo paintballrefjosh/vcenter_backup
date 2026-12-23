@@ -6,8 +6,8 @@ import Toast from '../UI/Toast';
 
 const alertLabels: Record<AlertType, { title: string; description: string }> = {
   backup_complete: { title: 'Backup Complete', description: 'Notify when a backup job finishes successfully' },
-  backup_failed: { title: 'Backup Failed', description: 'Notify when a backup job fails' },
-  storage_warning: { title: 'Storage Warning', description: 'Notify when storage utilization exceeds threshold' },
+  backup_failed: { title: 'Backup Problems', description: 'Notify when a backup or restore fails, or a backup looks too small' },
+  storage_warning: { title: 'Storage Warning', description: 'Notify when a backup target is almost full or unavailable' },
   vcenter_disconnected: { title: 'vCenter Disconnected', description: 'Notify when a vCenter connection is lost' },
 };
 
@@ -15,6 +15,7 @@ export default function AlertsConfig() {
   const [alerts, setAlerts] = useState<AlertConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState<number | null>(null);
+  const [testing, setTesting] = useState<number | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
   useEffect(() => { fetchAlerts(); }, []);
@@ -43,6 +44,19 @@ export default function AlertsConfig() {
     }
   };
 
+  const sendTest = async (alert: AlertConfig) => {
+    setTesting(alert.id);
+    try {
+      await api.post(`/admin/alerts/${alert.id}/test`);
+      setToast({ message: 'Test alert sent', type: 'success' });
+    } catch (e: unknown) {
+      const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail;
+      setToast({ message: detail ?? 'Failed to send test alert', type: 'error' });
+    } finally {
+      setTesting(null);
+    }
+  };
+
   if (loading) {
     return <div className="space-y-4">{[...Array(4)].map((_, i) => <div key={i} className="skeleton h-32 rounded-xl" />)}</div>;
   }
@@ -50,6 +64,10 @@ export default function AlertsConfig() {
   return (
     <div>
       {toast && <Toast message={toast.message} type={toast.type} onClose={() => setToast(null)} />}
+      <p className="text-sm text-gray-500 mb-4">
+        Problems always appear under the bell. Add an email address or webhook to hear about them elsewhere too.
+        Email also needs the SMTP settings on the General tab. A problem that keeps repeating is sent once a day.
+      </p>
       <div className="space-y-4">
         {alerts.map((alert) => {
           const meta = alertLabels[alert.type] ?? { title: alert.type, description: '' };
@@ -116,9 +134,8 @@ export default function AlertsConfig() {
                           const val = parseInt(e.target.value);
                           setAlerts(alerts.map((a) => (a.id === alert.id ? { ...a, threshold_percent: val } : a)));
                         }}
-                        onMouseUp={(e) => {
-                          updateAlert(alert, { threshold_percent: parseInt((e.target as HTMLInputElement).value) });
-                        }}
+                        onPointerUp={(e) => updateAlert(alert, { threshold_percent: parseInt(e.currentTarget.value) })}
+                        onKeyUp={(e) => updateAlert(alert, { threshold_percent: parseInt(e.currentTarget.value) })}
                         className="w-full accent-primary-500"
                       />
                       <div className="flex justify-between text-xs text-gray-500 mt-1">
@@ -126,6 +143,13 @@ export default function AlertsConfig() {
                       </div>
                     </div>
                   )}
+                  <button
+                    onClick={() => sendTest(alert)}
+                    disabled={testing === alert.id || (!alert.email_recipients && !alert.webhook_url)}
+                    className="px-3 py-1.5 text-xs rounded-lg bg-gray-800 text-gray-300 hover:bg-gray-700 disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {testing === alert.id ? 'Sending...' : 'Send test'}
+                  </button>
                 </div>
               )}
             </div>

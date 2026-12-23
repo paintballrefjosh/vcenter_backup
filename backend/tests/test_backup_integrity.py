@@ -13,7 +13,7 @@ from app.database import Base
 from app.models.backup import BackupGroup, BackupJob, JobStatus, JobType
 from app.models.settings import BackupTarget, TargetType
 from app.models.vcenter import VCenterServer
-from app.services import backup, transfer, vcenter
+from app.services import alerts, backup, transfer, vcenter
 from tests.fakes import MB, VM, Datastore, SSHServer
 
 
@@ -73,6 +73,7 @@ async def env(request, tmp_path, monkeypatch):
     async def connect(server): return si
     monkeypatch.setattr(vcenter.vcenter_service, 'connect', connect)
     monkeypatch.setattr(backup, 'AsyncSessionLocal', sessions)
+    monkeypatch.setattr(alerts, 'AsyncSessionLocal', sessions)
     monkeypatch.setattr(backup, '_find_vm_by_id', lambda si, vm_id: vm)
     monkeypatch.setattr(backup, '_find_datacenter_name', lambda content, vm: 'dc')
     real_source = transfer.DatastoreSource

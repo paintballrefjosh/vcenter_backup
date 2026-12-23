@@ -468,6 +468,25 @@ async def update_alert(
     return alert
 
 
+@router.post("/alerts/{alert_id}/test", status_code=status.HTTP_204_NO_CONTENT)
+async def test_alert(
+    alert_id: int,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Send a test message to the alert's destinations and report any error."""
+    from app.services.alerts import deliver
+
+    alert = await db.get(AlertConfig, alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert config not found")
+    if not alert.webhook_url and not alert.email_recipients:
+        raise HTTPException(status_code=400, detail="Add an email address or webhook first")
+    errors = await deliver(db, alert, "Test alert", "vCenter Backup Manager can reach you here.")
+    if errors:
+        raise HTTPException(status_code=400, detail="; ".join(errors)[:500])
+
+
 @router.delete("/alerts/{alert_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_alert(
     alert_id: int,
