@@ -42,6 +42,9 @@ class BackupTarget(Base):
     total_bytes = Column(BigInteger, default=0, nullable=False)
     used_bytes = Column(BigInteger, default=0, nullable=False)
     validation_error = Column(String(1024), nullable=True)
+    # The copy of this application's own database
+    app_backup_at = Column(DateTime, nullable=True)  # UTC, of the last good one
+    app_backup_error = Column(String(1024), nullable=True)
 
 
 class AlertConfig(Base):

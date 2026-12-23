@@ -139,6 +139,13 @@ If the key changes, the target is disabled and reported. "Review new identity" o
 
 SMB, NFS and local targets have no such check.
 
+#### Copies of the application's database
+Once a day the application saves its own database (settings, groups, users, job history) to the `_app-database` folder of every active target. "Save now" on the target makes a copy right away. Every copy is read back before it counts, and a failure is reported.
+
+The newest 30 copies are kept. `app_backup_keep` in General Settings changes that, 0 turns the copies off. How to restore one is in [installation.md](installation.md#restore-the-database).
+
+The copies contain password hashes and the SMTP password. The passwords of vCenter servers and targets in them are encrypted with `SECRET_KEY`, which is not part of the copy. Keep your `.env` file somewhere safe too.
+
 ### vCenter Servers
 Configure VMware vCenter connections:
 - Display name, hostname, port (default 443)

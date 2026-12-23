@@ -179,3 +179,16 @@ async def init_db():
             "ALTER TABLE backup_targets "
             "ADD COLUMN IF NOT EXISTS host_key TEXT"
         ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_targets "
+            "ADD COLUMN IF NOT EXISTS app_backup_at DATETIME"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "ALTER TABLE backup_targets "
+            "ADD COLUMN IF NOT EXISTS app_backup_error VARCHAR(1024)"
+        ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('app_backup_keep', '30', "
+            "'Daily copies of this application''s own database to keep on each backup target (0 = make none)')"
+        ))

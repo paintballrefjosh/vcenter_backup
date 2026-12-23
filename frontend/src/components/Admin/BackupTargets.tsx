@@ -1,12 +1,13 @@
 import React, { useState, useEffect } from 'react';
 import { BackupTarget, BackupTargetCreate, TargetType } from '../../types';
-import api from '../../services/api';
-import { Fingerprint,
+import api, { apiError } from '../../services/api';
+import { Database, Fingerprint,
   Plus, Pencil, Trash2, HardDrive, Cloud, Server, Folder, Terminal,
   X, RefreshCw, AlertCircle, ChevronRight, ChevronLeft,
   FolderOpen, Loader2,
 } from 'lucide-react';
 import IdentityModal from './IdentityModal';
+import { formatDistanceToNow } from '../../utils/format';
 import Toast from '../UI/Toast';
 
 const typeIcon = (type: TargetType) => {
@@ -384,6 +385,7 @@ export default function BackupTargets() {
   const [targets, setTargets] = useState<BackupTarget[]>([]);
   const [loading, setLoading] = useState(true);
   const [showForm, setShowForm] = useState(false);
+  const [savingDb, setSavingDb] = useState<number | null>(null);
   const [identityOf, setIdentityOf] = useState<BackupTarget | null>(null);
   const [editTarget, setEditTarget] = useState<BackupTarget | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
@@ -409,6 +411,20 @@ export default function BackupTargets() {
       setToast({ message: 'Target added and validated successfully', type: 'success' });
     } else {
       setToast({ message: `Target added but validation failed: ${res.data.validation_error}`, type: 'error' });
+    }
+  };
+
+  const saveDatabase = async (id: number) => {
+    setSavingDb(id);
+    try {
+      const res = await api.post<BackupTarget>(`/admin/backup-targets/${id}/app-backup`);
+      setTargets((prev) => prev.map((t) => (t.id === id ? res.data : t)));
+      setToast({ message: 'Application database saved', type: 'success' });
+    } catch (e) {
+      setToast({ message: `Not saved: ${apiError(e, 'unknown error')}`, type: 'error' });
+      fetchTargets();
+    } finally {
+      setSavingDb(null);
     }
   };
 
@@ -533,6 +549,29 @@ export default function BackupTargets() {
                   <Fingerprint className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{target.identity_changed ? 'Review new identity' : target.host_key_fingerprint ?? 'Identity not known yet'}</span>
                 </button>
+              )}
+              {target.type !== 's3' && (
+                <div className="mt-2 flex items-center justify-between gap-2 text-xs">
+                  <span
+                    className={`flex items-center gap-1.5 min-w-0 ${target.app_backup_error ? 'text-red-400' : 'text-gray-500'}`}
+                    title={target.app_backup_error ?? "A daily copy of this application's own settings and job history"}
+                  >
+                    <Database className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {target.app_backup_error ? 'App database not saved, last copy ' : 'App database saved '}
+                      {target.app_backup_at ? formatDistanceToNow(target.app_backup_at) : 'never'}
+                    </span>
+                  </span>
+                  {target.is_active && (
+                    <button
+                      onClick={() => saveDatabase(target.id)}
+                      disabled={savingDb !== null}
+                      className="shrink-0 text-gray-400 hover:text-white transition-colors disabled:opacity-50"
+                    >
+                      {savingDb === target.id ? 'Saving...' : 'Save now'}
+                    </button>
+                  )}
+                </div>
               )}
               <div className="mt-2 flex items-center justify-between">
                 <span className={`text-xs font-medium ${target.is_active ? 'text-green-400' : 'text-red-400'}`}>

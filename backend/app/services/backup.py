@@ -441,20 +441,24 @@ class BackupService:
         def folder(j: BackupJob) -> str:
             safe_name = re.sub(r'[^\w\-.]', '_', j.vm_name)
             return f"{safe_name}/job_{j.id}"
+        return BackupService.storage_folder(target, folder(job), folder(prev_job) if prev_job else None)
 
+    @staticmethod
+    def storage_folder(target: BackupTarget, folder: str, prev_folder: Optional[str] = None):
+        """A folder on a target, in the form _storage_for returns."""
         host = target.host or ""
         username = target.username or ""
         password = decrypt_value(target.password) if target.password else ""
 
         if target.type == TargetType.smb:
             share, _, subpath = (target.path or "").strip("/").partition("/")
-            smb_dir = (f"/{subpath}" if subpath else "") + f"/{folder(job)}"
+            smb_dir = (f"/{subpath}" if subpath else "") + f"/{folder}"
             return f"/{share}{smb_dir}", lambda: transfer.SMBDestination(
                 host, username, password, share, smb_dir)
 
         base = (target.path or "").rstrip("/")
-        path = f"{base}/{folder(job)}"
-        prev_path = f"{base}/{folder(prev_job)}" if prev_job else None
+        path = f"{base}/{folder}"
+        prev_path = f"{base}/{prev_folder}" if prev_folder else None
         if target.type == TargetType.ssh:
             host_key = target.host_key
             return path, lambda: transfer.SSHDestination(

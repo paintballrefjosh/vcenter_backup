@@ -484,6 +484,18 @@ class LocalDestination(_PiecesMixin):
             shutil.rmtree(self.job_dir)
         os.makedirs(self.job_dir)
 
+    def make_folder(self) -> None:
+        os.makedirs(self.job_dir, exist_ok=True)
+
+    def make_private(self, name: str) -> None:
+        os.chmod(os.path.join(self.job_dir, name), 0o600)
+
+    def rename(self, name: str, new_name: str) -> None:
+        os.rename(os.path.join(self.job_dir, name), os.path.join(self.job_dir, new_name))
+
+    def delete(self, name: str) -> None:
+        os.remove(os.path.join(self.job_dir, name))
+
     def create(self, name: str) -> _FileWriter:
         # 'x' refuses to open an existing file, which could be a hardlink.
         return _FileWriter(open(os.path.join(self.job_dir, name), 'xb'))
@@ -571,6 +583,18 @@ class SSHDestination(_PiecesMixin):
     def prepare(self) -> None:
         _sftp_rm_recursive(self.sftp, self.job_dir)
         _sftp_makedirs(self.sftp, self.job_dir)
+
+    def make_folder(self) -> None:
+        _sftp_makedirs(self.sftp, self.job_dir)
+
+    def make_private(self, name: str) -> None:
+        self.sftp.chmod(f"{self.job_dir}/{name}", 0o600)
+
+    def rename(self, name: str, new_name: str) -> None:
+        self.sftp.rename(f"{self.job_dir}/{name}", f"{self.job_dir}/{new_name}")
+
+    def delete(self, name: str) -> None:
+        self.sftp.remove(f"{self.job_dir}/{name}")
 
     def create(self, name: str) -> _FileWriter:
         # 'x' refuses to open an existing file, which could be a hardlink.
@@ -730,6 +754,18 @@ class SMBDestination:
         for entry in self.conn.listPath(self.share, self.job_dir):
             if entry.filename not in ('.', '..'):
                 self.conn.deleteFiles(self.share, f"{self.job_dir}/{entry.filename}")
+
+    def make_folder(self) -> None:
+        _smb_makedirs(self.conn, self.share, self.job_dir)
+
+    def make_private(self, name: str) -> None:
+        pass  # up to the share's permissions
+
+    def rename(self, name: str, new_name: str) -> None:
+        self.conn.rename(self.share, f"{self.job_dir}/{name}", f"{self.job_dir}/{new_name}")
+
+    def delete(self, name: str) -> None:
+        self.conn.deleteFiles(self.share, f"{self.job_dir}/{name}")
 
     def create(self, name: str) -> _SMBWriter:
         return _SMBWriter(self.conn, self.share, f"{self.job_dir}/{name}")

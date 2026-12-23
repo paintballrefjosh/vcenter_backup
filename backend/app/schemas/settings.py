@@ -1,3 +1,4 @@
+from datetime import datetime
 from pydantic import BaseModel
 from typing import Optional, List
 from app.models.settings import TargetType, AlertType
@@ -57,6 +58,8 @@ class BackupTargetRead(BackupTargetBase):
     host_key_type: Optional[str] = None
     host_key_fingerprint: Optional[str] = None
     identity_changed: bool = False
+    app_backup_at: Optional[datetime] = None
+    app_backup_error: Optional[str] = None
 
     model_config = {"from_attributes": True}
 

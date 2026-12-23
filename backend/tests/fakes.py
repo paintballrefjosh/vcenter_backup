@@ -224,6 +224,10 @@ class _SFTP(paramiko.SFTPServerInterface):
     def mkdir(self, path, attr): os.mkdir(path); return paramiko.SFTP_OK
     @_guard
     def rmdir(self, path): os.rmdir(path); return paramiko.SFTP_OK
+    @_guard
+    def rename(self, old, new): os.rename(old, new); return paramiko.SFTP_OK
+    @_guard
+    def chattr(self, path, attr): os.chmod(path, attr.st_mode); return paramiko.SFTP_OK
 
 
 class _Auth(paramiko.ServerInterface):
