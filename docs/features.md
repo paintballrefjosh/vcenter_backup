@@ -77,6 +77,11 @@ cd job_123/web-flat.vmdk.pieces && cat * > /somewhere/web-flat.vmdk
 
 Copying a backup folder elsewhere copies the shared pieces in full, unless the tool preserves hard links (such as `rsync -H`).
 
+### Snapshots
+Each backup copies the VM's disks from a temporary snapshot. If VMware Tools are running, the guest first writes its files to disk (quiescing). Otherwise the backup holds what the disk would after a power cut, which operating systems and databases recover from by themselves.
+
+The latter is also used for Windows VMs where VMware makes a *writable* snapshot (VSS with `disk.EnableUUID`), because such a snapshot can't be copied as plain files.
+
 ### Damage Checks
 Every backup has a list of checksums, `SHA256SUMS`, made from the data as it arrived. The application compares the stored backups with it every 7 days, or as often as `backup_check_days` in General Settings says (0 turns it off).
 

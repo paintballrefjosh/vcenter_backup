@@ -161,7 +161,21 @@ def _take_snapshot(vm, snapshot_name: str):
     Attempts a quiesced snapshot first (requires VMware Tools + guest support).
     Falls back to a crash-consistent snapshot if quiescing fails, which is
     safe for most workloads and always works regardless of guest OS state.
+
+    With some Windows guests a quiesced snapshot is writable: VSS changes it
+    after it was taken, and those changes are in a second delta. Its disks
+    can't be copied as plain files, so it is replaced by a crash-consistent one.
     """
+    def crash_consistent():
+        _wait_for_task(vm.CreateSnapshot_Task(
+            name=snapshot_name,
+            description="vcbackup automated (crash-consistent)",
+            memory=False,
+            quiesce=False,
+        ))
+
+    # The VM isn't running on a snapshot, so this is what has to be frozen
+    before = {d.descriptor for d in transfer.get_snapshot_disks(vm)}
     try:
         task = vm.CreateSnapshot_Task(
             name=snapshot_name,
@@ -173,15 +187,15 @@ def _take_snapshot(vm, snapshot_name: str):
     except Exception as e:
         err = str(e).lower()
         if 'quiesce' in err or 'quiescing' in err or 'vmware tools' in err or 'freeze' in err:
-            task = vm.CreateSnapshot_Task(
-                name=snapshot_name,
-                description="vcbackup automated (crash-consistent)",
-                memory=False,
-                quiesce=False,
-            )
-            _wait_for_task(task)
-        else:
-            raise
+            crash_consistent()
+            return
+        raise
+
+    _, frozen = _snapshot_disks(vm, snapshot_name)
+    if {d.descriptor for d in frozen} != before:
+        print(f"{vm.name}: replacing the writable (VSS) snapshot with a crash-consistent one")
+        _remove_snapshot_by_name(vm, snapshot_name)
+        crash_consistent()
 
 
 # Merging a snapshot that grew during a long copy can take hours.
