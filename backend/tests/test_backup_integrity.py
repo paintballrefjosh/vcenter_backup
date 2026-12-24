@@ -257,3 +257,25 @@ def test_smb_writer_preserves_every_byte(chunks):
             w.write_at(i * 10, c)
     w.finish(len(chunks) * 10)
     assert bytes(conn.data) == b''.join(c or bytes(10) for c in chunks)
+
+
+async def test_writable_vss_snapshot_is_replaced(env):
+    env.vm.vss = True
+    job = await env.run()
+    assert job.status == JobStatus.success, job.error_message
+    assert env.vm.quiesced == [True, False] and env.vm.snaps == []
+    assert (env.folder(job) / 'web.vmx').read_bytes() == b'config'
+    again = await env.run(JobType.incremental)
+    assert again.status == JobStatus.success and env.vm.quiesced == [True, False] * 2
+
+
+async def test_writable_snapshot_that_cannot_be_removed_fails_the_backup(env):
+    env.vm.vss, env.vm.fail_removals = True, 1
+    job = await env.run()
+    assert job.status == JobStatus.failed and env.vm.quiesced == [True]
+    assert env.vm.snaps == []
+
+
+async def test_normal_snapshot_stays_quiesced(env):
+    assert (await env.run()).status == JobStatus.success
+    assert env.vm.quiesced == [True]

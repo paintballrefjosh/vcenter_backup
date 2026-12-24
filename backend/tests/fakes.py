@@ -82,10 +82,13 @@ def task(error=None):
 
 
 class Snapshot:
-    def __init__(self, vm, name):
+    def __init__(self, vm, name, writable=False):
         self.vm, self.name = vm, name
         self.snapshot, self.childSnapshotList = self, []
         self.config = vm.make_config(on_snapshot=False)
+        if writable:                           # Windows with VSS: has a delta of its own
+            disk = self.config.hardware.device[0]
+            disk.backing = NS(fileName='[ds1] web/web-000002.vmdk', changeId=vm.change_id)
 
     def RemoveSnapshot_Task(self, removeChildren):
         if self.vm.fail_removals:
@@ -103,6 +106,8 @@ class VM:
     def __init__(self, store):
         self.store, self.snaps, self.generation = store, [], 1
         self.fail_removals = 0
+        self.vss = False
+        self.quiesced = []                     # of each snapshot taken
         self.name = 'web'
         self.fail_power_on = False
         self.runtime = NS(powerState='poweredOn')
@@ -162,8 +167,10 @@ class VM:
             chain.append(NS(fileKey=[5, 6]))
         return NS(file=files, disk=[NS(key=2000, chain=chain)])
 
-    def CreateSnapshot_Task(self, name, **kw):
-        self.snaps.append(Snapshot(self, name))
+    def CreateSnapshot_Task(self, name, quiesce=False, **kw):
+        assert not self.snaps, 'one snapshot at a time'
+        self.quiesced.append(quiesce)
+        self.snaps.append(Snapshot(self, name, writable=self.vss and quiesce))
         return task()
 
     def QueryChangedDiskAreas(self, snapshot, deviceKey, startOffset, changeId):

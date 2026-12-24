@@ -16,6 +16,7 @@ from app.services.auth import get_password_hash
 from app.services.vcenter import vcenter_service
 from app.services.backup import CANCELLED_MESSAGE, PARTIAL_RESTORE_MESSAGE, backup_service
 from app.services.checks import backup_checker
+from app.services.file_restore import file_restore
 from app.services.schedule import get_timezone, is_due, may_start
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
@@ -400,6 +401,7 @@ async def lifespan(app: FastAPI):
     new_vm_task = asyncio.create_task(new_vm_watcher())
     check_task = asyncio.create_task(backup_checker.run())
     app_backup_task = asyncio.create_task(app_backup.run())
+    file_restore_task = asyncio.create_task(file_restore.run())
     yield
     # Shutdown
     poller_task.cancel()
@@ -408,7 +410,9 @@ async def lifespan(app: FastAPI):
     new_vm_task.cancel()
     check_task.cancel()
     app_backup_task.cancel()
-    for task in (poller_task, executor_task, scheduler_task, new_vm_task, check_task, app_backup_task):
+    file_restore_task.cancel()
+    for task in (poller_task, executor_task, scheduler_task, new_vm_task, check_task, app_backup_task,
+                 file_restore_task):
         try:
             await task
         except asyncio.CancelledError:

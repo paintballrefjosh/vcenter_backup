@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { HardDriveDownload } from 'lucide-react';
+import { FolderSearch, HardDriveDownload } from 'lucide-react';
 import { BackupJob, CheckStatus, VMBackupAssignment } from '../../types';
 import api, { apiError } from '../../services/api';
 import { useTimezone } from '../../context/TimezoneContext';
 import { formatBytes, formatDateTime, formatDistanceToNow } from '../../utils/format';
+import FilesModal from './FilesModal';
 
 const POLL_MS = 10_000;
 const MAX_SHOWN = 10;
@@ -32,6 +33,7 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
   const [failed, setFailed] = useState(false);
   const [checks, setChecks] = useState<CheckStatus | null>(null);
   const [checkError, setCheckError] = useState('');
+  const [filesOf, setFilesOf] = useState<BackupJob | null>(null);
 
   const load = useCallback(() => {
     api.get<BackupJob[]>('/backups/jobs', { params: { vm_name: assignment.vm_name } })
@@ -75,6 +77,7 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
 
   return (
     <div className="py-1">
+      {filesOf && <FilesModal job={filesOf} onClose={() => setFilesOf(null)} />}
       {restore && (
         <p className={`text-xs py-1.5 ${restore.status === 'failed' ? 'text-red-400' : restore.status === 'success' ? 'text-gray-400' : 'text-blue-400'}`}>
           {restoreText(restore)}
@@ -98,9 +101,18 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
             )}
             {canRestore && (
               <button
+                onClick={() => setFilesOf(job)}
+                aria-label={`Files of ${assignment.vm_name} from ${formatDateTime(job.start_time, timezone)}`}
+                className="ml-auto flex items-center gap-1.5 px-2 py-1 rounded-md text-gray-300 hover:bg-gray-700/60 transition-colors"
+              >
+                <FolderSearch className="w-3.5 h-3.5" /> Files
+              </button>
+            )}
+            {canRestore && (
+              <button
                 onClick={() => onRestore(job)}
                 aria-label={`Restore ${assignment.vm_name} from ${formatDateTime(job.start_time, timezone)}`}
-                className="ml-auto flex items-center gap-1.5 px-2 py-1 rounded-md text-teal-300 hover:bg-teal-900/40 transition-colors"
+                className="flex items-center gap-1.5 px-2 py-1 rounded-md text-teal-300 hover:bg-teal-900/40 transition-colors"
               >
                 <HardDriveDownload className="w-3.5 h-3.5" /> Restore
               </button>

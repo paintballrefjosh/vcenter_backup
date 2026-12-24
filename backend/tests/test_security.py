@@ -54,7 +54,8 @@ async def c(tmp_path, monkeypatch):
 
 
 async def test_every_route_needs_a_login(c):
-    public = {('POST', '/api/auth/login'), ('POST', '/api/auth/refresh'), ('GET', '/health')}
+    public = {('POST', '/api/auth/login'), ('POST', '/api/auth/refresh'), ('GET', '/health'),
+              ('GET', '/api/backups/download/{key}')}          # needs a key that works once
     checked = 0
     for route, methods in main.app.openapi()['paths'].items():
         for method in (m.upper() for m in methods):

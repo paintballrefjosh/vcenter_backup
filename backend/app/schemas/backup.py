@@ -121,3 +121,15 @@ class BackupOverview(BaseModel):
     pending_jobs: int
     recent_jobs: List[BackupJobRead]
     pending_jobs_list: List[BackupJobRead] = []
+
+
+class BrowseFilesRequest(BaseModel):
+    volume: Optional[str] = None
+    inode: Optional[int] = None  # of a folder; None is the top one
+
+
+class DownloadRequest(BaseModel):
+    volume: str
+    inode: Optional[int] = None
+    path: str  # only for the name of the download and the log
+    folder: bool = False

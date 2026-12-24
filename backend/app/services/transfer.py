@@ -156,7 +156,7 @@ def plan_backup(vm, disks: List[DiskInfo]) -> List[BackupFile]:
 
         extents = 0
         for f in unit:
-            if f.name.lower().endswith('-ctk.vmdk'):
+            if re.search(r'-ctk\.vmdk[^/]*$', f.name, re.IGNORECASE):
                 continue  # change-tracking data, only meaningful to the live VM
             if f.type == 'diskExtent':
                 extents += 1
@@ -474,6 +474,18 @@ class _FileWriter:
         self.f.close()
 
 
+class _LocalRandom:
+    """Reads any part of a file. The other destinations have the same."""
+    def __init__(self, path: str):
+        self.f = open(path, 'rb')
+
+    def read_ranges(self, ranges: List[tuple[int, int]]) -> List[bytes]:
+        return [os.pread(self.f.fileno(), length, offset) for offset, length in ranges]
+
+    def close(self) -> None:
+        self.f.close()
+
+
 class LocalDestination(_PiecesMixin):
     def __init__(self, job_dir: str, prev_dir: Optional[str] = None):
         self.job_dir = job_dir
@@ -521,6 +533,9 @@ class LocalDestination(_PiecesMixin):
         for n in names:
             os.link(f"{source}/{n}", f"{target}/{n}")
 
+    def open_random(self, name: str) -> _LocalRandom:
+        return _LocalRandom(os.path.join(self.job_dir, name))
+
     def open_file(self, name: str, previous: bool = False):
         return open(os.path.join(self.prev_dir if previous else self.job_dir, name), 'rb')
 
@@ -566,6 +581,17 @@ class _SFTPReader:
             self.pos = end
         out, self.buf = self.buf[:n], self.buf[n:]
         return bytes(out)
+
+    def close(self) -> None:
+        self.f.close()
+
+
+class _SFTPRandom:
+    def __init__(self, f):
+        self.f = f
+
+    def read_ranges(self, ranges: List[tuple[int, int]]) -> List[bytes]:
+        return [bytes(b) for b in self.f.readv(ranges)]
 
     def close(self) -> None:
         self.f.close()
@@ -624,6 +650,9 @@ class SSHDestination(_PiecesMixin):
             code = stdout.channel.recv_exit_status()
             if code != 0:
                 raise OSError(f"ln ended with status {code}")
+
+    def open_random(self, name: str) -> _SFTPRandom:
+        return _SFTPRandom(self.sftp.file(f"{self.job_dir}/{name}", 'rb'))
 
     def open_file(self, name: str, previous: bool = False) -> _SFTPReader:
         path = f"{self.prev_dir if previous else self.job_dir}/{name}"
@@ -741,6 +770,22 @@ class _SMBReader:
         pass
 
 
+class _SMBRandom:
+    def __init__(self, conn, share: str, path: str):
+        self.conn, self.share, self.path = conn, share, path
+
+    def read_ranges(self, ranges: List[tuple[int, int]]) -> List[bytes]:
+        found = []
+        for offset, length in ranges:
+            buf = io.BytesIO()
+            self.conn.retrieveFileFromOffset(self.share, self.path, buf, offset, length)
+            found.append(buf.getvalue())
+        return found
+
+    def close(self) -> None:
+        pass
+
+
 class SMBDestination:
     supports_pieces = False
 
@@ -782,6 +827,9 @@ class SMBDestination:
 
     open_file = open_read
 
+    def open_random(self, name: str) -> _SMBRandom:
+        return _SMBRandom(self.conn, self.share, f"{self.job_dir}/{name}")
+
     def inventory(self) -> dict[str, tuple]:
         parent, _, folder = self.job_dir.rpartition('/')
         if folder not in [e.filename for e in self.conn.listPath(self.share, parent or '/')]:
@@ -796,6 +844,17 @@ class SMBDestination:
             self.conn.close()
         except Exception:
             pass
+
+
+def open_storage(spec: dict):
+    """Connect to a folder on a target. The spec is plain data, so it can go to another process."""
+    kind, folder = spec["type"], spec["folder"]
+    if kind == "local":
+        return LocalDestination(folder, spec.get("prev_folder"))
+    login = spec["host"], spec["username"], spec["password"]
+    if kind == "ssh":
+        return SSHDestination(*login, spec["host_key"], folder, spec.get("prev_folder"))
+    return SMBDestination(*login, spec["share"], folder)
 
 
 # ── Copying ───────────────────────────────────────────────────────────────────
@@ -1007,7 +1066,10 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
 
 # ── Restoring ─────────────────────────────────────────────────────────────────
 
-_DISK_DATA = re.compile(r'-(flat|rdm|rdmp)\.vmdk$', re.IGNORECASE)
+# Disks can have been renamed, for example to "web.vmdk-new" with "web-flat.vmdk-new"
+_DISK_DATA = re.compile(r'-(flat|rdm|rdmp)(\.vmdk[^/]*)$', re.IGNORECASE)
+_DESCRIPTOR = re.compile(r'\.vmdk[^/]*$', re.IGNORECASE)
+_NOT_A_DISK = re.compile(r'-(ctk|delta|sesparse)\.vmdk[^/]*$|-\d{6}\.vmdk[^/]*$', re.IGNORECASE)
 
 
 @dataclass
@@ -1031,9 +1093,8 @@ def plan_restore(vm, backup_files: dict[str, int]) -> List[RestoreItem]:
         raise Exception("The backup contains no disk data")
     for name in backup_files:
         # Every descriptor must come with its data file.
-        if name.lower().endswith('.vmdk') and not _DISK_DATA.search(name) \
-                and not re.search(r'-(ctk|delta|sesparse)\.vmdk$|-\d{6}\.vmdk$', name, re.IGNORECASE) \
-                and not any(_DISK_DATA.sub('', d) == name[:-5] for d in backup):
+        if _DESCRIPTOR.search(name) and not _DISK_DATA.search(name) and not _NOT_A_DISK.search(name) \
+                and not any(_DISK_DATA.sub(r'\2', d) == name for d in backup):
             raise Exception(f"The backup is incomplete: disk data for {name} is missing")
 
     disks = get_snapshot_disks(vm)

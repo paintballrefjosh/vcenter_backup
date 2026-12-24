@@ -1,6 +1,8 @@
 import asyncio
 import json
 import uuid
+from urllib.parse import quote
+from fastapi.responses import StreamingResponse
 from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
@@ -10,13 +12,15 @@ from app.services.auth import get_current_admin, get_current_user
 from app.services.vcenter import vcenter_service
 from app.services.backup import backup_service
 from app.services.checks import backup_checker
+from app.services.file_restore import FileRestoreError, file_restore
 from app.websockets.manager import backup_manager
 from app.models.backup import BackupGroup, BackupJob, VMBackupAssignment, JobStatus, JobType
+from app.models.settings import BackupTarget
 from app.models.vcenter import VCenterServer
 from app.schemas.backup import (
     BackupGroupCreate, BackupGroupUpdate, BackupGroupRead,
     BackupJobRead, VMBackupAssignmentCreate, VMBackupAssignmentUpdate, VMBackupAssignmentRead,
-    TriggerBackupRequest, RestoreRequest,
+    TriggerBackupRequest, RestoreRequest, BrowseFilesRequest, DownloadRequest,
 )
 from app.schemas.vcenter import VMInfo
 from app.models.user import User
@@ -350,6 +354,74 @@ async def restore_from_job(
     await db.commit()
     await db.refresh(restore_job)
     return restore_job
+
+
+async def _files_of(db: AsyncSession, job_id: int) -> dict:
+    """Where the files of a finished backup are."""
+    job = await db.get(BackupJob, job_id)
+    if not job or job.type == JobType.restore or job.status != JobStatus.success:
+        raise HTTPException(status_code=404, detail="There is no such backup")
+    group = await db.get(BackupGroup, job.group_id) if job.group_id else None
+    target = await db.get(BackupTarget, group.target_id) if group and group.target_id else None
+    if not target:
+        raise HTTPException(status_code=400, detail="The backup's target no longer exists")
+    try:
+        return backup_service.storage_spec(target, backup_service.job_folder(job))[1]
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+# Administrators only: a backup holds every file of the VM, whoever may read it there
+@router.post("/jobs/{job_id}/browse")
+async def browse_backup(
+    job_id: int,
+    body: BrowseFilesRequest,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """The volumes in a backup or, with a volume, the contents of one of its folders."""
+    spec = await _files_of(db, job_id)
+    request = {"do": "list", "volume": body.volume, "inode": body.inode} if body.volume else {"do": "volumes"}
+    try:
+        return await file_restore.browse(job_id, spec, request)
+    except FileRestoreError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+
+@router.post("/jobs/{job_id}/download")
+async def prepare_download(
+    job_id: int,
+    body: DownloadRequest,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """An address from which a file, or a folder as ZIP, can be downloaded once."""
+    spec = await _files_of(db, job_id)
+    print(f"{current_user.username} downloads {body.path!r} from backup {job_id}")
+    name = body.path.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1] or "files"
+    key = file_restore.ticket(
+        job_id, spec, {"do": "folder" if body.folder else "file", "volume": body.volume, "inode": body.inode},
+        f"{name}.zip" if body.folder else name)
+    return {"url": f"/api/backups/download/{key}"}
+
+
+@router.get("/download/{key}")
+async def download(key: str):
+    """No login: the key is the permission."""
+    try:
+        found = await file_restore.download(key)
+    except FileRestoreError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    if not found:
+        raise HTTPException(status_code=404, detail="This download has expired. Start it again.")
+    name, size, content = found
+    headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+        "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store",
+    }
+    if size is not None:
+        headers["Content-Length"] = str(size)
+    return StreamingResponse(content, media_type="application/octet-stream", headers=headers)
 
 
 @router.get("/jobs/{job_id}/files")
