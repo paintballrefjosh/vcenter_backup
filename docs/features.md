@@ -120,6 +120,14 @@ Restores the contents of a VM's disks from a successful backup, into the origina
 
 ---
 
+### Restoring Single Files
+"Files" next to a backup opens its disks. You can go through the folders and download single files, or whole folders as a ZIP. Nothing is changed, neither in the backup nor in the VM. Only administrators can do this, because a backup holds every file of the VM.
+
+- Supported are ext2/3/4, NTFS, FAT, exFAT, HFS+ and UFS, also on LVM. ZFS, XFS, Btrfs, LVM thin volumes and encrypted disks can't be opened. Restore the whole VM for those.
+- Links are shown but not downloaded. A ZIP lists what it leaves out in `_not_included.txt`.
+- Files that Windows stored deduplicated, compacted or encrypted (EFS) are refused, because they would come out wrong.
+- A backup isn't deleted while someone looks through it.
+
 ## Admin
 
 ### General Settings

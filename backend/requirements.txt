@@ -19,3 +19,4 @@ websockets==17.4
 python-dotenv==1.2.4
 pysmb==1.2.9.1
 paramiko==5.1.0
+pytsk3==20261210

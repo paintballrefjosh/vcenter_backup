@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 from typing import List, Optional
+from collections import Counter
 from datetime import datetime, timezone
 import asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -373,6 +374,7 @@ class BackupService:
         self._stopping: set[int] = set()
         # Backups being checked for damage. They must not be deleted meanwhile.
         self.checking: set[int] = set()
+        self.browsing: Counter[int] = Counter()  # backups whose files are being read
 
     async def stop_job(self, db: AsyncSession, job_id: int) -> None:
         """
@@ -444,7 +446,8 @@ class BackupService:
                 BackupJob.status.in_([JobStatus.pending, JobStatus.running]),
                 BackupJob.source_job_id.is_not(None),
             ))
-        return set(result.scalars().all()) | set(self._restore_sources.values()) | self.checking
+        return set(result.scalars().all()) | set(self._restore_sources.values()) | self.checking \
+            | {i for i, n in self.browsing.items() if n > 0}
 
     @staticmethod
     def _storage_for(target: BackupTarget, job: BackupJob, prev_job: Optional[BackupJob] = None):
@@ -452,33 +455,40 @@ class BackupService:
         Where a job's files live. Returns (display path, function that connects
         and returns the matching transfer.*Destination).
         """
-        def folder(j: BackupJob) -> str:
-            safe_name = re.sub(r'[^\w\-.]', '_', j.vm_name)
-            return f"{safe_name}/job_{j.id}"
+        folder = BackupService.job_folder
         return BackupService.storage_folder(target, folder(job), folder(prev_job) if prev_job else None)
+
+    @staticmethod
+    def job_folder(job: BackupJob) -> str:
+        safe_name = re.sub(r'[^\w\-.]', '_', job.vm_name)
+        return f"{safe_name}/job_{job.id}"
 
     @staticmethod
     def storage_folder(target: BackupTarget, folder: str, prev_folder: Optional[str] = None):
         """A folder on a target, in the form _storage_for returns."""
-        host = target.host or ""
-        username = target.username or ""
-        password = decrypt_value(target.password) if target.password else ""
+        path, spec = BackupService.storage_spec(target, folder, prev_folder)
+        return path, lambda: transfer.open_storage(spec)
 
+    @staticmethod
+    def storage_spec(target: BackupTarget, folder: str, prev_folder: Optional[str] = None) -> tuple[str, dict]:
+        """(display path, what transfer.open_storage needs)"""
+        spec = {
+            "host": target.host or "",
+            "username": target.username or "",
+            "password": decrypt_value(target.password) if target.password else "",
+        }
         if target.type == TargetType.smb:
             share, _, subpath = (target.path or "").strip("/").partition("/")
             smb_dir = (f"/{subpath}" if subpath else "") + f"/{folder}"
-            return f"/{share}{smb_dir}", lambda: transfer.SMBDestination(
-                host, username, password, share, smb_dir)
+            return f"/{share}{smb_dir}", {**spec, "type": "smb", "share": share, "folder": smb_dir}
 
         base = (target.path or "").rstrip("/")
         path = f"{base}/{folder}"
-        prev_path = f"{base}/{prev_folder}" if prev_folder else None
+        spec.update(folder=path, prev_folder=f"{base}/{prev_folder}" if prev_folder else None)
         if target.type == TargetType.ssh:
-            host_key = target.host_key
-            return path, lambda: transfer.SSHDestination(
-                host, username, password, host_key, path, prev_path)
+            return path, {**spec, "type": "ssh", "host_key": target.host_key}
         if target.type in (TargetType.local, TargetType.nfs):
-            return path, lambda: transfer.LocalDestination(path, prev_path)
+            return path, {**spec, "type": "local"}
         raise Exception(f"{target.type.value} targets are not supported")
 
     async def _remove_job_snapshot(self, server, vm, vm_id: str, snapshot_name: str) -> Optional[str]:
