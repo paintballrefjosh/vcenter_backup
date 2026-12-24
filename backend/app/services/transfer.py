@@ -156,7 +156,7 @@ def plan_backup(vm, disks: List[DiskInfo]) -> List[BackupFile]:
 
         extents = 0
         for f in unit:
-            if f.name.lower().endswith('-ctk.vmdk'):
+            if re.search(r'-ctk\.vmdk[^/]*$', f.name, re.IGNORECASE):
                 continue  # change-tracking data, only meaningful to the live VM
             if f.type == 'diskExtent':
                 extents += 1
@@ -1007,7 +1007,10 @@ def run_backup(source: DatastoreSource, dest, vm, snapshot_ref,
 
 # ── Restoring ─────────────────────────────────────────────────────────────────
 
-_DISK_DATA = re.compile(r'-(flat|rdm|rdmp)\.vmdk$', re.IGNORECASE)
+# Disks can have been renamed, for example to "web.vmdk-new" with "web-flat.vmdk-new"
+_DISK_DATA = re.compile(r'-(flat|rdm|rdmp)(\.vmdk[^/]*)$', re.IGNORECASE)
+_DESCRIPTOR = re.compile(r'\.vmdk[^/]*$', re.IGNORECASE)
+_NOT_A_DISK = re.compile(r'-(ctk|delta|sesparse)\.vmdk[^/]*$|-\d{6}\.vmdk[^/]*$', re.IGNORECASE)
 
 
 @dataclass
@@ -1031,9 +1034,8 @@ def plan_restore(vm, backup_files: dict[str, int]) -> List[RestoreItem]:
         raise Exception("The backup contains no disk data")
     for name in backup_files:
         # Every descriptor must come with its data file.
-        if name.lower().endswith('.vmdk') and not _DISK_DATA.search(name) \
-                and not re.search(r'-(ctk|delta|sesparse)\.vmdk$|-\d{6}\.vmdk$', name, re.IGNORECASE) \
-                and not any(_DISK_DATA.sub('', d) == name[:-5] for d in backup):
+        if _DESCRIPTOR.search(name) and not _DISK_DATA.search(name) and not _NOT_A_DISK.search(name) \
+                and not any(_DISK_DATA.sub(r'\2', d) == name for d in backup):
             raise Exception(f"The backup is incomplete: disk data for {name} is missing")
 
     disks = get_snapshot_disks(vm)

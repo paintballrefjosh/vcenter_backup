@@ -236,3 +236,22 @@ def test_smb_reader_reads_in_order():
     while chunk := r.read(100):
         out += chunk
     assert out == data
+
+
+def test_renamed_disk_can_be_restored():
+    from types import SimpleNamespace as NS
+    from app.services import transfer
+    d, f, ctk = '[ds1] a/a.vmdk-new', '[ds1] a/a-flat.vmdk-new', '[ds1] a/a-ctk.vmdk-new'
+    vm = NS(
+        layoutEx=NS(file=[NS(key=1, name=d, type='diskDescriptor', size=1), NS(key=2, name=f, type='diskExtent', size=9),
+                          NS(key=3, name=ctk, type='diskExtent', size=1)],
+                    disk=[NS(key=2000, chain=[NS(fileKey=[1, 2, 3])])]),
+        config=NS(hardware=NS(device=[NS(key=2000, capacityInKB=1, capacityInBytes=1024, backing=NS(fileName=d))])))
+    assert [i.vmware_path for i in transfer.plan_backup(vm, transfer.get_snapshot_disks(vm))] == [d, f]
+    files = {'a.vmx': 3, 'a.vmdk-new': 1, 'a-flat.vmdk-new': 1024}
+    item, = transfer.plan_restore(vm, files)
+    assert (item.backup_name, item.vmware_path, item.size) == ('a-flat.vmdk-new', f, 1024)
+    with pytest.raises(Exception, match='disk data for b.vmdk-new is missing'):
+        transfer.plan_restore(vm, {**files, 'b.vmdk-new': 1})
+    with pytest.raises(Exception, match='no disk data'):
+        transfer.plan_restore(vm, {'a.vmdk-new': 1})
