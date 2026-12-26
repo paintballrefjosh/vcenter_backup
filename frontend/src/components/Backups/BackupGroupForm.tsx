@@ -15,7 +15,6 @@ const defaultForm: BackupGroupCreate = {
   target_id: null,
   retention_days: 30,
   max_backups: 10,
-  max_size_gb: 500,
   incremental_freq_hours: 24,
   full_backup_enabled: true,
   full_freq_days: 7,
@@ -41,7 +40,6 @@ export default function BackupGroupForm({ group, targets, onSubmit, onCancel }: 
         target_id: group.target_id,
         retention_days: group.retention_days,
         max_backups: group.max_backups,
-        max_size_gb: group.max_size_gb,
         incremental_freq_hours: group.incremental_freq_hours,
         full_backup_enabled: group.full_backup_enabled,
         full_freq_days: group.full_freq_days,
@@ -155,30 +153,16 @@ export default function BackupGroupForm({ group, targets, onSubmit, onCancel }: 
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="label">Max Size (GB)</label>
-              <input
-                type="number"
-                className="input"
-                value={form.max_size_gb}
-                onChange={(e) => setForm({ ...form, max_size_gb: parseFloat(e.target.value) })}
-                min={1}
-                step={0.5}
-                required
-              />
-            </div>
-            <div>
-              <label className="label">Incremental Every (hrs)</label>
-              <input
-                type="number"
-                className="input"
-                value={form.incremental_freq_hours}
-                onChange={(e) => setForm({ ...form, incremental_freq_hours: parseInt(e.target.value) })}
-                min={1}
-                required
-              />
-            </div>
+          <div>
+            <label className="label">Incremental Every (hrs)</label>
+            <input
+              type="number"
+              className="input"
+              value={form.incremental_freq_hours}
+              onChange={(e) => setForm({ ...form, incremental_freq_hours: parseInt(e.target.value) })}
+              min={1}
+              required
+            />
           </div>
 
           <div className="flex items-center justify-between p-3 bg-gray-800/50 rounded-lg">

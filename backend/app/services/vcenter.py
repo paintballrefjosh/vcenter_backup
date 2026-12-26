@@ -5,7 +5,7 @@ import asyncio
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.models.vcenter import VCenterServer
 from app.schemas.vcenter import VCenterStatus, VMInfo
 from app.services.storage import decrypt_value
@@ -188,13 +188,18 @@ class VCenterService:
     async def get_all_connections(self, db: AsyncSession) -> List[VCenterStatus]:
         result = await db.execute(select(VCenterServer).where(VCenterServer.is_active == True))
         servers = result.scalars().all()
-        statuses = []
-        for server in servers:
-            status = await self.get_connection_status(server)
-            statuses.append(status)
-            if status.status == "connected":
-                server.last_connected = status.last_connected
+        statuses = [await self.get_connection_status(server) for server in servers]
+        # Every open dashboard does this at the same time. In a transaction that
+        # has already read the row, MariaDB refuses to update it when another
+        # changed it since, so do it in a new one.
         await db.commit()
+        for status in statuses:
+            if status.status == "connected":
+                await db.execute(
+                    update(VCenterServer).where(VCenterServer.id == status.id)
+                    .values(last_connected=status.last_connected)
+                    .execution_options(synchronize_session=False))
+                await db.commit()
         return statuses
 
 

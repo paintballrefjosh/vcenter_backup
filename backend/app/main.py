@@ -1,7 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Dict
+from typing import Dict, Optional
 from fastapi import FastAPI
 from sqlalchemy import select
 from app.config import settings
@@ -17,7 +17,7 @@ from app.services.vcenter import vcenter_service
 from app.services.backup import CANCELLED_MESSAGE, PARTIAL_RESTORE_MESSAGE, backup_service
 from app.services.checks import backup_checker
 from app.services.file_restore import file_restore
-from app.services.schedule import get_timezone, is_due, may_start
+from app.services.schedule import LastRun, get_timezone, is_due, may_start
 from app.services.storage import storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
 from app.routers import auth, dashboard, backups, admin, notifications, users
@@ -189,6 +189,30 @@ async def job_executor():
             task.cancel()
 
 
+async def _last_full(db, assignment: VMBackupAssignment) -> Optional[LastRun]:
+    """
+    When this VM's last good full backup ran, even if that backup has been
+    deleted since. Otherwise a group that keeps few backups would make a new
+    full one each time the last is deleted.
+    """
+    fulls = (await db.execute(
+        select(BackupJob).where(
+            BackupJob.vm_id == assignment.vm_id,
+            BackupJob.group_id == assignment.group_id,
+            BackupJob.status == JobStatus.success,
+            BackupJob.type == JobType.full,
+        ).order_by(BackupJob.end_time.desc())
+    )).scalars().all()
+    good = next((j for j in fulls if not j.damage), None)
+    if good:
+        assignment.last_full_start, assignment.last_full_end = good.start_time, good.end_time
+    elif fulls:  # only damaged ones: time for a new one
+        assignment.last_full_start = assignment.last_full_end = None
+    if assignment.last_full_end is None:
+        return None
+    return LastRun(assignment.last_full_start, assignment.last_full_end)
+
+
 async def backup_scheduler():
     """
     Every minute, check every VM assignment against its group's schedule and
@@ -218,6 +242,9 @@ async def backup_scheduler():
                     group = group_result.scalar_one_or_none()
                     if not group:
                         continue
+
+                    # Before the retention below can delete that backup
+                    last_full = await _last_full(db, assignment)
 
                     # Skip if there is already a pending or running job for this VM
                     active_result = await db.execute(
@@ -251,18 +278,6 @@ async def backup_scheduler():
                             cooldown = timedelta(minutes=settings.FAILED_RETRY_COOLDOWN_MINUTES)
                             if now - failed_at < cooldown:
                                 continue
-
-                    # Last successful full backup for this VM+group
-                    last_full_result = await db.execute(
-                        select(BackupJob).where(
-                            BackupJob.vm_id == assignment.vm_id,
-                            BackupJob.group_id == assignment.group_id,
-                            BackupJob.status == JobStatus.success,
-                            BackupJob.damage.is_(None),
-                            BackupJob.type == JobType.full,
-                        ).order_by(BackupJob.end_time.desc()).limit(1)
-                    )
-                    last_full = last_full_result.scalar_one_or_none()
 
                     # Last successful backup of any type (excluding restore)
                     last_any_result = await db.execute(
@@ -302,8 +317,8 @@ async def backup_scheduler():
                         db.add(new_job)
                         new_jobs.append(f"{job_type.value}:{assignment.vm_name}")
 
+                await db.commit()
                 if new_jobs:
-                    await db.commit()
                     print(f"Backup scheduler queued: {', '.join(new_jobs)}")
 
                 # Enforce retention for every assignment regardless of whether a new job was queued
