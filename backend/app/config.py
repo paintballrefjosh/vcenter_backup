@@ -10,6 +10,9 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 30
     VCENTER_POLL_INTERVAL: int = 30
     WS_HEARTBEAT_INTERVAL: int = 15
+    # Where the web server is reached from here, to see when its certificate
+    # expires. The name of the service in docker-compose.yml. Empty: don't check.
+    OWN_HTTPS_ADDRESS: str = "frontend:443"
 
     # Don't re-queue a scheduled backup for a VM whose most recent attempt failed
     # within this window. Prevents a tight failure loop (e.g. destination
