@@ -7,11 +7,13 @@ delivery problem can't affect the backup that reports it.
 import asyncio
 import json
 import smtplib
+import socket
 import ssl
 import urllib.request
 from datetime import datetime, timedelta
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formatdate, make_msgid, parseaddr
 from typing import List, Optional
 
 from sqlalchemy import delete, func, select
@@ -104,14 +106,54 @@ async def deliver(db: AsyncSession, alert: AlertConfig, title: str, body: str) -
             errors.append(f"Webhook: {e}")
     if alert.email_recipients:
         recipients = alert.email_recipients
-        try:
-            smtp = await _get_smtp_settings(db)
-            if not smtp.get("smtp_host"):
-                raise Exception("no SMTP server is set in General settings")
-            await loop.run_in_executor(None, lambda: _send_email(smtp, recipients, title, body))
-        except Exception as e:
-            errors.append(f"Email: {e}")
+        error = await send_email(db, recipients, title, body)
+        if error:
+            errors.append(f"Email: {error}")
     return errors
+
+
+async def send_email(db: AsyncSession, recipients: str, title: str, body: str) -> Optional[str]:
+    """Send with the server in the General settings. Returns what went wrong, if anything."""
+    smtp = {}
+    try:
+        smtp = await _get_smtp_settings(db)
+        if not smtp.get("smtp_host"):
+            raise Exception("no SMTP server is set in General settings")
+        await asyncio.get_running_loop().run_in_executor(
+            None, lambda: _send_email(smtp, recipients, title, body))
+    except Exception as e:
+        return _explain(e, smtp)
+    return None
+
+
+def _explain(e: Exception, smtp: dict) -> str:
+    server = f"{smtp.get('smtp_host')}:{smtp.get('smtp_port') or 587}"
+
+    def said(code, message) -> str:
+        text = message.decode(errors="replace") if isinstance(message, bytes) else str(message)
+        return f"{code} {' '.join(text.split())}"
+
+    if isinstance(e, smtplib.SMTPAuthenticationError):
+        return f"{server} refused the username or password ({said(e.smtp_code, e.smtp_error)})"
+    if isinstance(e, smtplib.SMTPRecipientsRefused):
+        return "; ".join(f"the server refused {to} ({said(*why)})" for to, why in e.recipients.items())
+    if isinstance(e, smtplib.SMTPSenderRefused):
+        return f"the server refused the sender {e.sender} ({said(e.smtp_code, e.smtp_error)})"
+    if isinstance(e, smtplib.SMTPResponseException):
+        return f"the server answered {said(e.smtp_code, e.smtp_error)}"
+    if isinstance(e, smtplib.SMTPServerDisconnected):
+        return f"{server} closed the connection. Port 465 needs SSL, 587 and 25 don't start with it"
+    if isinstance(e, ssl.SSLCertVerificationError):
+        return f"the certificate of {server} was not accepted: {e.verify_message}"
+    if isinstance(e, ssl.SSLError):
+        return f"no secure connection to {server}. Check the port: 465 for SSL, 587 for STARTTLS"
+    if isinstance(e, socket.gaierror):
+        return f"the server name {smtp.get('smtp_host')} was not found"
+    if isinstance(e, TimeoutError):
+        return f"{server} did not answer. Check the port and any firewall"
+    if isinstance(e, ConnectionRefusedError):
+        return f"{server} refused the connection. Check the port"
+    return str(e) or type(e).__name__
 
 
 # ── Delivery helpers (run in executor — synchronous) ──────────────────────────
@@ -135,7 +177,10 @@ def _send_webhook(url: str, subject: str, body: str) -> None:
 
 def _send_email(smtp: dict, recipients: str, subject: str, body: str) -> None:
     host = smtp.get("smtp_host", "")
-    port = int(smtp.get("smtp_port") or 587)
+    try:
+        port = int(smtp.get("smtp_port") or 587)
+    except ValueError:
+        raise ValueError("smtp_port must be a number") from None
     from_addr = smtp.get("smtp_from") or smtp.get("smtp_username", "")
     username = smtp.get("smtp_username", "")
     password = smtp.get("smtp_password", "")
@@ -145,6 +190,9 @@ def _send_email(smtp: dict, recipients: str, subject: str, body: str) -> None:
     msg["From"] = from_addr
     msg["To"] = ", ".join(to_list)
     msg["Subject"] = subject
+    # Mail without these often ends up as spam
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=parseaddr(from_addr)[1].rpartition("@")[2] or None)
     msg.attach(MIMEText(body, "plain"))
 
     ctx = ssl.create_default_context()
@@ -152,7 +200,7 @@ def _send_email(smtp: dict, recipients: str, subject: str, body: str) -> None:
         with smtplib.SMTP_SSL(host, port, context=ctx, timeout=20) as server:
             if username:
                 server.login(username, password)
-            server.sendmail(from_addr, to_list, msg.as_string())
+            refused = server.sendmail(from_addr, to_list, msg.as_string())
     else:
         with smtplib.SMTP(host, port, timeout=20) as server:
             server.ehlo()
@@ -163,7 +211,10 @@ def _send_email(smtp: dict, recipients: str, subject: str, body: str) -> None:
                 if not encrypted:
                     raise Exception("the server offers no encryption, so the password was not sent")
                 server.login(username, password)
-            server.sendmail(from_addr, to_list, msg.as_string())
+            refused = server.sendmail(from_addr, to_list, msg.as_string())
+
+    if refused:  # the others did get it
+        raise smtplib.SMTPRecipientsRefused(refused)
 
 
 async def _get_smtp_settings(db: AsyncSession) -> dict:
