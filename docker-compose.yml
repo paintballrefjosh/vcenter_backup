@@ -50,16 +50,22 @@ services:
     ports:
       - "${FRONTEND_HTTP_PORT:-80}:80"
       - "${FRONTEND_HTTPS_PORT:-443}:443"
-    # Uncomment to enable HTTPS — mount your SSL certificate and key:
-    # volumes:
-    #   - /path/to/your/cert.pem:/etc/nginx/ssl/cert.pem:ro
-    #   - /path/to/your/key.pem:/etc/nginx/ssl/key.pem:ro
+    environment:
+      TLS_NAMES: ${TLS_NAMES:-}
+      HTTPS_REDIRECT: ${HTTPS_REDIRECT:-true}
+      HTTPS_PORT: ${FRONTEND_HTTPS_PORT:-443}
+    volumes:
+      - tls_data:/etc/nginx/tls
+      # The application makes its own certificate. To use yours, uncomment:
+      # - /path/to/your/cert.pem:/etc/nginx/ssl/cert.pem:ro
+      # - /path/to/your/key.pem:/etc/nginx/ssl/key.pem:ro
     networks:
       - backend_net
 
 volumes:
   db_data:
   backup_data:
+  tls_data:
 
 networks:
   backend_net:

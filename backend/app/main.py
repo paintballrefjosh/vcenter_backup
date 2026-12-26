@@ -9,7 +9,7 @@ from app.database import init_db, AsyncSessionLocal
 from app.models.user import User
 from app.models.backup import BackupJob, BackupGroup, KnownVM, VMBackupAssignment, JobStatus, JobType
 from app.models.vcenter import VCenterServer
-from app.models.settings import AlertConfig, AlertType, GeneralSetting
+from app.models.settings import SECRET_SETTINGS, AlertConfig, AlertType, GeneralSetting
 from app.services.alerts import notify, resolve
 from app.services.app_backup import app_backup
 from app.services.auth import get_password_hash
@@ -18,7 +18,7 @@ from app.services.backup import CANCELLED_MESSAGE, PARTIAL_RESTORE_MESSAGE, back
 from app.services.checks import backup_checker
 from app.services.file_restore import file_restore
 from app.services.schedule import LastRun, get_timezone, is_due, may_start
-from app.services.storage import storage_service
+from app.services.storage import encrypt_value, storage_service
 from app.websockets.manager import dashboard_manager, backup_manager
 from app.routers import auth, dashboard, backups, admin, notifications, users
 
@@ -64,6 +64,16 @@ async def check_conditions(tracker: ConditionTracker, db, connections, targets) 
                 f"Storage almost full: {t.name}",
                 f"{used:.0f}% used, {(t.total_bytes - t.used_bytes) / 1024 ** 4:.1f} TB free.",
                 f"Storage has space again: {t.name}")
+
+
+async def encrypt_old_settings():
+    """Older versions stored these passwords as they are."""
+    async with AsyncSessionLocal() as db:
+        for setting in (await db.execute(select(GeneralSetting).where(
+                GeneralSetting.key.in_(SECRET_SETTINGS)))).scalars():
+            if setting.value and not setting.value.startswith("gAAAA"):  # how encrypted ones start
+                setting.value = encrypt_value(setting.value)
+        await db.commit()
 
 
 async def create_default_admin():
@@ -407,6 +417,7 @@ async def lifespan(app: FastAPI):
     # Startup
     await init_db()
     await create_default_admin()
+    await encrypt_old_settings()
     async with AsyncSessionLocal() as db:
         await storage_service.learn_host_keys(db)  # before any job needs it
     await reset_stuck_jobs()

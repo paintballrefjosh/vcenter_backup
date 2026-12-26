@@ -18,6 +18,10 @@ class AlertType(str, enum.Enum):
     vcenter_disconnected = "vcenter_disconnected"
 
 
+# General settings that are stored encrypted and never sent to the browser
+SECRET_SETTINGS = {"smtp_password"}
+
+
 class GeneralSetting(Base):
     __tablename__ = "general_settings"
 

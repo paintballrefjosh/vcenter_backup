@@ -23,7 +23,7 @@ A comprehensive web application for managing VMware vCenter backups. Built with 
 └───────┼─────────────┼────────────┼────────────┼──────┘
         │             │            │            │
 ┌───────▼─────────────▼────────────▼────────────▼──────┐
-│                  Nginx (Port 80)                      │
+│              Nginx (Ports 80 and 443)                 │
 │         Serves static files + proxies /api /ws       │
 └───────────────────────────┬───────────────────────────┘
                             │
@@ -69,7 +69,7 @@ cp .env.sample .env
 docker compose up -d --build
 
 # 4. Access the application
-# Frontend: http://localhost
+# Frontend: https://localhost (makes its own certificate, see docs/installation.md)
 # API docs: http://localhost:8000/docs
 # Backend direct: http://localhost:8000
 ```

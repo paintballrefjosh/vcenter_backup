@@ -11,7 +11,7 @@ from app.services.app_backup import app_backup
 from app.services.storage import (
     encrypt_value, fetch_host_key, host_key_fingerprint, storage_service,
 )
-from app.models.settings import GeneralSetting, BackupTarget, AlertConfig, TargetType
+from app.models.settings import SECRET_SETTINGS, GeneralSetting, BackupTarget, AlertConfig, TargetType
 from app.models.vcenter import VCenterServer
 from app.schemas.settings import (
     HostKeyApproval, HostKeyRead,
@@ -230,13 +230,18 @@ async def update_setting(
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    value = data.value
+    if key in SECRET_SETTINGS and value:
+        value = encrypt_value(value)
+        if len(value) > 1024:
+            raise HTTPException(status_code=400, detail="This password is too long")
     result = await db.execute(select(GeneralSetting).where(GeneralSetting.key == key))
     setting = result.scalar_one_or_none()
     if not setting:
-        setting = GeneralSetting(key=key, value=data.value)
+        setting = GeneralSetting(key=key, value=value)
         db.add(setting)
     else:
-        setting.value = data.value
+        setting.value = value
     await db.commit()
     await db.refresh(setting)
     return setting
