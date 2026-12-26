@@ -197,3 +197,8 @@ async def init_db():
                 "ALTER TABLE vm_backup_assignments "
                 f"ADD COLUMN IF NOT EXISTS {column} DATETIME"
             ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('smtp_verify_certificate', 'true', "
+            "'Check the certificate of the mail server. Turn off only for your own server with a self-signed one')"
+        ))

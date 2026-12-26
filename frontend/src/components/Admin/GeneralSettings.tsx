@@ -109,7 +109,10 @@ export default function GeneralSettings() {
   const fetchSettings = async () => {
     try {
       const res = await api.get<GeneralSetting[]>('/admin/settings');
-      setSettings(res.data);
+      // Keep the email settings together, also ones a later version added
+      const first = res.data.findIndex((s) => s.key.startsWith('smtp_'));
+      const rank = (s: GeneralSetting, i: number) => (s.key.startsWith('smtp_') ? first : i);
+      setSettings(res.data.map((s, i) => ({ s, r: rank(s, i) })).sort((a, b) => a.r - b.r).map(({ s }) => s));
     } catch {
       setToast({ message: 'Failed to load settings', type: 'error' });
     } finally {
@@ -118,6 +121,7 @@ export default function GeneralSettings() {
   };
 
   const PASSWORD_KEYS = ['smtp_password'];
+  const SWITCH_KEYS = ['smtp_verify_certificate'];
   const lastSmtp = settings.filter((s) => s.key.startsWith('smtp_')).pop()?.key;
 
   const startEdit = (setting: GeneralSetting) => {
@@ -129,6 +133,16 @@ export default function GeneralSettings() {
   const cancelEdit = () => {
     setEditingKey(null);
     setEditValue('');
+  };
+
+  const toggle = async ({ key, value }: GeneralSetting) => {
+    try {
+      const res = await api.put<GeneralSetting>(`/admin/settings/${key}`, { value: value === 'false' ? 'true' : 'false' });
+      setSettings((all) => all.map((s) => (s.key === key ? res.data : s)));
+      setToast({ message: 'Setting updated', type: 'success' });
+    } catch {
+      setToast({ message: 'Failed to update setting', type: 'error' });
+    }
   };
 
   const saveEdit = async (key: string) => {
@@ -171,7 +185,24 @@ export default function GeneralSettings() {
                   <div className="text-xs text-gray-500">{setting.description}</div>
                 )}
               </div>
-              {editingKey === setting.key ? (
+              {SWITCH_KEYS.includes(setting.key) ? (
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={setting.value !== 'false'}
+                  aria-label={setting.key}
+                  onClick={() => toggle(setting)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                    setting.value !== 'false' ? 'bg-primary-600' : 'bg-gray-600'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                      setting.value !== 'false' ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              ) : editingKey === setting.key ? (
                 <div className="flex items-center gap-2">
                   {setting.key === 'timezone' ? (
                     <select
