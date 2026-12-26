@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
 from app.models.settings import AlertConfig, AlertType, GeneralSetting, Notification
+from app.services.storage import decrypt_value
 
 # An ongoing problem is emailed at most this often
 REPEAT_AFTER = timedelta(hours=24)
@@ -170,4 +171,7 @@ async def _get_smtp_settings(db: AsyncSession) -> dict:
     result = await db.execute(
         select(GeneralSetting).where(GeneralSetting.key.in_(keys))
     )
-    return {s.key: (s.value or "") for s in result.scalars().all()}
+    values = {s.key: (s.value or "") for s in result.scalars().all()}
+    if values.get("smtp_password"):
+        values["smtp_password"] = decrypt_value(values["smtp_password"])
+    return values

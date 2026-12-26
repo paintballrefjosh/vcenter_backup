@@ -76,7 +76,9 @@ INFO:     Application startup complete.
 
 ### 5. Access the application
 
-Open `http://<your-server-ip>` in a browser.
+Open `https://<your-server>` in a browser. Plain `http://` leads there too.
+
+The application makes its own certificate, so the browser warns you the first time. See [HTTPS](#https) to get rid of the warning.
 
 **Default credentials:**
 - Username: `admin`
@@ -94,6 +96,28 @@ Open `http://<your-server-ip>` in a browser.
 4. **Set up alert notifications** — Admin → Alerts & Notifications
 5. **Create backup groups** — Backups → Create Group
 6. **Assign VMs to groups** — Backups → select VMs → assign to group
+
+---
+
+## HTTPS
+
+HTTP (port 80) only leads to HTTPS (port 443). Change the ports with `FRONTEND_HTTP_PORT` and `FRONTEND_HTTPS_PORT` in `.env`.
+
+**With the certificate the application makes.** Set `TLS_NAMES` in `.env` to the names and addresses you open it with, such as `backup.example.com,10.0.0.5`, and run `docker compose up -d`. Then have your computer trust the certificate, or accept the browser's warning:
+
+```bash
+docker compose cp frontend:/etc/nginx/tls/cert.pem vcenter-backup.crt
+```
+
+- Windows: double-click the file, choose Install Certificate > Local Machine > "Trusted Root Certification Authorities"
+- macOS: open it in Keychain Access and set it to "Always Trust"
+- Firefox: accept the warning once; it remembers the certificate
+
+Compare the fingerprint first with the one in `docker compose logs frontend | grep -i fingerprint`. The certificate is valid for 800 days and is replaced in its last 30, or when `TLS_NAMES` changes. The new one must be trusted again. It can't be used to vouch for other sites.
+
+**With your own certificate.** Uncomment the two lines under `volumes` in `docker-compose.yml`. A renewed file is picked up within a day, or right away with `docker compose restart frontend`. If your tool replaces the file instead of writing to it, only the restart works.
+
+**Behind a proxy that already does HTTPS.** Have it send `X-Forwarded-Proto: https`, or set `HTTPS_REDIRECT=false`. With `false`, anyone can also open the application over plain HTTP, which sends passwords unencrypted.
 
 ---
 

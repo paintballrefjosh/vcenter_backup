@@ -1,7 +1,7 @@
 from datetime import datetime
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from typing import Optional, List
-from app.models.settings import TargetType, AlertType
+from app.models.settings import SECRET_SETTINGS, TargetType, AlertType
 
 
 class GeneralSettingRead(BaseModel):
@@ -11,6 +11,12 @@ class GeneralSettingRead(BaseModel):
     description: Optional[str] = None
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def hide_secret(self):
+        if self.key in SECRET_SETTINGS and self.value:
+            self.value = "********"
+        return self
 
 
 class GeneralSettingUpdate(BaseModel):
