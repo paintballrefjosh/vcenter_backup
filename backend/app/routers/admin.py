@@ -15,7 +15,7 @@ from app.models.settings import SECRET_SETTINGS, GeneralSetting, BackupTarget, A
 from app.models.vcenter import VCenterServer
 from app.schemas.settings import (
     HostKeyApproval, HostKeyRead,
-    GeneralSettingRead, GeneralSettingUpdate,
+    GeneralSettingRead, GeneralSettingUpdate, TestEmailRequest,
     BackupTargetCreate, BackupTargetUpdate, BackupTargetRead,
     AlertConfigRead, AlertConfigUpdate,
     BrowseRequest, BrowseEntry, BrowseResult,
@@ -245,6 +245,20 @@ async def update_setting(
     await db.commit()
     await db.refresh(setting)
     return setting
+
+
+@router.post("/settings/test-email", status_code=status.HTTP_204_NO_CONTENT)
+async def test_email(
+    data: TestEmailRequest,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Send a test message with the saved email settings and report any error."""
+    from app.services.alerts import send_email
+
+    error = await send_email(db, data.to, "Test email", "The email settings of vCenter Backup Manager work.")
+    if error:
+        raise HTTPException(status_code=400, detail=error[:500])
 
 
 # ---- Backup Targets ----

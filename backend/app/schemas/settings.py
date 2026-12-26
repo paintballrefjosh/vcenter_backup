@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List
 from app.models.settings import SECRET_SETTINGS, TargetType, AlertType
 
@@ -21,6 +21,11 @@ class GeneralSettingRead(BaseModel):
 
 class GeneralSettingUpdate(BaseModel):
     value: str
+
+
+class TestEmailRequest(BaseModel):
+    # One or more addresses, separated by commas
+    to: str = Field(max_length=1024, pattern=r"^\s*[^\s@,;<>]+@[^\s@,;<>]+(\s*,\s*[^\s@,;<>]+@[^\s@,;<>]+)*\s*$")
 
 
 class BackupTargetBase(BaseModel):

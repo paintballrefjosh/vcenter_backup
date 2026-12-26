@@ -495,6 +495,15 @@ Update an alert configuration.
 
 ---
 
+### POST /api/admin/settings/test-email
+Send a test message with the saved email settings.
+
+**Request:** `{"to": "ops@example.com"}`, or several addresses separated by commas.
+
+**Response 204.** **400** with the reason if the mail server can't be reached or refuses the message.
+
+---
+
 ### POST /api/admin/alerts/{id}/test
 Send a test message to the alert's email addresses and webhook.
 

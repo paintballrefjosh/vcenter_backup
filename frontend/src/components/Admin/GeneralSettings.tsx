@@ -1,9 +1,10 @@
 import React, { useState, useEffect } from 'react';
-import { GeneralSetting } from '../../types';
+import { AlertConfig, GeneralSetting } from '../../types';
 import api from '../../services/api';
-import { Pencil, Check, X } from 'lucide-react';
+import { Pencil, Check, X, Send } from 'lucide-react';
 import Toast from '../UI/Toast';
 import { useTimezone } from '../../context/TimezoneContext';
+import { useAuth } from '../../hooks/useAuth';
 
 const TIMEZONES = [
   { label: '— Americas —', value: '', disabled: true },
@@ -34,6 +35,65 @@ const TIMEZONES = [
   { label: 'New Zealand (Auckland)',       value: 'Pacific/Auckland' },
 ];
 
+/** Sends a message with the saved settings, by default to whoever gets the alerts. */
+function TestEmail({ editing }: { editing: boolean }) {
+  const { user } = useAuth();
+  const [to, setTo] = useState('');
+  const [sending, setSending] = useState(false);
+  const [result, setResult] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    api.get<AlertConfig[]>('/admin/alerts')
+      .then((res) => res.data.find((a) => a.email_recipients)?.email_recipients)
+      .catch(() => undefined)
+      .then((address) => setTo((typed) => typed || address || user?.email || ''));
+  }, [user?.email]);
+
+  const send = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSending(true);
+    setResult(null);
+    try {
+      await api.post('/admin/settings/test-email', { to });
+      setResult({ ok: true, text: `The mail server accepted the message to ${to}. Check that it arrived, also in the spam folder.` });
+    } catch (err: any) {
+      const detail = err.response?.data?.detail;
+      setResult({ ok: false, text: typeof detail === 'string' ? `Not sent: ${detail}` : err.response?.status === 422 ? 'Enter a valid email address.' : 'Could not send the test email.' });
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return (
+    <form onSubmit={send} className="py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <label htmlFor="test-email" className="text-sm font-medium text-gray-200">Test email</label>
+          <div className="text-xs text-gray-500">
+            {editing ? 'Save or cancel your change first' : 'Sends a message with the saved smtp settings above'}
+          </div>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            id="test-email"
+            className="input text-sm w-64"
+            value={to}
+            placeholder="you@example.com"
+            onChange={(e) => setTo(e.target.value)}
+          />
+          <button type="submit" disabled={sending || editing || !to.trim()} className="btn-secondary text-sm whitespace-nowrap flex items-center gap-2 disabled:opacity-50">
+            <Send className="w-4 h-4" />
+            {sending ? 'Sending...' : 'Send test email'}
+          </button>
+        </div>
+      </div>
+      <p role="status" className={`text-sm break-words ${result ? 'mt-2' : ''} ${result?.ok ? 'text-green-400' : 'text-red-400'}`}>
+        {result?.text}
+      </p>
+    </form>
+  );
+}
+
 export default function GeneralSettings() {
   const [settings, setSettings] = useState<GeneralSetting[]>([]);
   const [loading, setLoading] = useState(true);
@@ -58,6 +118,7 @@ export default function GeneralSettings() {
   };
 
   const PASSWORD_KEYS = ['smtp_password'];
+  const lastSmtp = settings.filter((s) => s.key.startsWith('smtp_')).pop()?.key;
 
   const startEdit = (setting: GeneralSetting) => {
     setEditingKey(setting.key);
@@ -102,7 +163,8 @@ export default function GeneralSettings() {
       ) : (
         <div className="card divide-y divide-gray-800">
           {settings.map((setting) => (
-            <div key={setting.key} className="flex items-center justify-between py-3 first:pt-0 last:pb-0">
+            <React.Fragment key={setting.key}>
+            <div className="flex items-center justify-between py-3 first:pt-0 last:pb-0">
               <div className="flex-1 min-w-0 mr-4">
                 <div className="text-sm font-medium text-gray-200">{setting.key}</div>
                 {setting.description && (
@@ -163,6 +225,8 @@ export default function GeneralSettings() {
                 </div>
               )}
             </div>
+            {setting.key === lastSmtp && <TestEmail editing={!!editingKey?.startsWith('smtp_')} />}
+            </React.Fragment>
           ))}
         </div>
       )}
