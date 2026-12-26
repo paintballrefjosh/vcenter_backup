@@ -1,5 +1,7 @@
 """Sending email, against a small mail server."""
 import socket
+import ssl
+import subprocess
 import threading
 
 import pytest
@@ -8,13 +10,13 @@ from app.models.settings import GeneralSetting
 from tests.test_security import c  # noqa: F401
 
 URL = '/api/admin/settings/test-email'
-KEYS = ['host', 'port', 'from', 'sender', 'username']
+KEYS = ['host', 'port', 'from', 'sender', 'username', 'password', 'verify_certificate']
 
 
 class MailServer:
     """Takes mail for anyone except nobody@; one connection at a time."""
     def __init__(self):
-        self.mail, self.offer = [], []
+        self.mail, self.offer, self.tls, self.secure = [], [], None, None
         self.sock = socket.create_server(('127.0.0.1', 0))
         self.port = self.sock.getsockname()[1]
         threading.Thread(target=self.run, daemon=True).start()
@@ -25,25 +27,38 @@ class MailServer:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
-            with conn, conn.makefile('rb') as f:
+            try:
+                self.talk(conn)
+            except OSError:  # hung up, or refused the certificate
+                pass
+            conn.close()
+
+    def talk(self, conn, greet=True):
+        self.secure = isinstance(conn, ssl.SSLSocket)
+        with conn, conn.makefile('rb') as f:
+            if greet:
                 conn.sendall(b'220 hi\r\n')
-                for line in f:
-                    word = line[:4].upper()
-                    if word == b'EHLO':
-                        lines = ['hi', *self.offer]
-                        reply = ''.join(f"250{'-' if i < len(lines) - 1 else ' '}{x}\r\n"
-                                        for i, x in enumerate(lines)).encode()
-                    elif word == b'RCPT' and b'nobody@' in line:
-                        reply = b'550 5.1.1 No such user\r\n'
-                    elif word == b'DATA':
-                        conn.sendall(b'354 go\r\n')
-                        self.mail.append(b''.join(iter(f.readline, b'.\r\n')).decode())
-                        reply = b'250 ok\r\n'
-                    else:
-                        reply = b'221 bye\r\n' if word == b'QUIT' else b'250 ok\r\n'
-                    conn.sendall(reply)
-                    if word == b'QUIT':
-                        break
+            while line := f.readline():
+                word = line[:4].upper()
+                if word == b'EHLO':
+                    offer = [] if self.secure else self.offer
+                    lines = ['hi', *offer]
+                    reply = ''.join(f"250{'-' if i < len(lines) - 1 else ' '}{x}\r\n"
+                                    for i, x in enumerate(lines)).encode()
+                elif word == b'STAR':
+                    conn.sendall(b'220 go\r\n')
+                    return self.talk(self.tls.wrap_socket(conn, server_side=True), greet=False)
+                elif word == b'RCPT' and b'nobody@' in line:
+                    reply = b'550 5.1.1 No such user\r\n'
+                elif word == b'DATA':
+                    conn.sendall(b'354 go\r\n')
+                    self.mail.append(b''.join(iter(f.readline, b'.\r\n')).decode())
+                    reply = b'250 ok\r\n'
+                else:
+                    reply = b'221 bye\r\n' if word == b'QUIT' else b'250 ok\r\n'
+                conn.sendall(reply)
+                if word == b'QUIT':
+                    break
 
 
 @pytest.fixture
@@ -95,6 +110,25 @@ async def test_says_what_is_wrong(mail):
     assert 'refused the connection' in (await mail.send())[1]
     await mail.use(host='no-such-host.invalid.')  # the dot: don't add the network's own domain
     assert 'was not found' in (await mail.send())[1]
+
+
+async def test_self_signed_certificate(mail, tmp_path):
+    cert, key = tmp_path / 'c.pem', tmp_path / 'k.pem'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-subj', '/CN=other',
+                    '-keyout', key, '-out', cert], check=True, capture_output=True)
+    mail.server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    mail.server.tls.load_cert_chain(cert, key)
+    mail.server.offer = ['STARTTLS']
+    await mail.use(host='127.0.0.1', port=mail.server.port, **{'from': 'app@example.com'})
+    for value in (None, 'true', ''):                    # checked unless it is turned off
+        if value is not None:
+            await mail.use(verify_certificate=value)
+        code, why = await mail.send()
+        assert code == 400 and 'was not accepted' in why and 'smtp_verify_certificate' in why
+    assert mail.server.mail == []
+    await mail.use(verify_certificate='false')
+    assert await mail.send() == (204, None)
+    assert mail.server.secure and len(mail.server.mail) == 1
 
 
 def test_reasons():

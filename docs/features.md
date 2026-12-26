@@ -156,7 +156,7 @@ Once a day the application saves its own database (settings, groups, users, job 
 
 The newest 30 copies are kept. `app_backup_keep` in General Settings changes that, 0 turns the copies off. How to restore one is in [installation.md](installation.md#restore-the-database).
 
-The copies contain password hashes and the SMTP password. The passwords of vCenter servers and targets in them are encrypted with `SECRET_KEY`, which is not part of the copy. Keep your `.env` file somewhere safe too.
+The copies contain password hashes. The passwords of vCenter servers, targets and the mail server in them are encrypted with `SECRET_KEY`, which is not part of the copy. Keep your `.env` file somewhere safe too.
 
 ### vCenter Servers
 Configure VMware vCenter connections:

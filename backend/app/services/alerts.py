@@ -144,7 +144,8 @@ def _explain(e: Exception, smtp: dict) -> str:
     if isinstance(e, smtplib.SMTPServerDisconnected):
         return f"{server} closed the connection. Port 465 needs SSL, 587 and 25 don't start with it"
     if isinstance(e, ssl.SSLCertVerificationError):
-        return f"the certificate of {server} was not accepted: {e.verify_message}"
+        return f"the certificate of {server} was not accepted: {e.verify_message}. " \
+               "If it is your own server, you can turn off smtp_verify_certificate"
     if isinstance(e, ssl.SSLError):
         return f"no secure connection to {server}. Check the port: 465 for SSL, 587 for STARTTLS"
     if isinstance(e, socket.gaierror):
@@ -196,6 +197,9 @@ def _send_email(smtp: dict, recipients: str, subject: str, body: str) -> None:
     msg.attach(MIMEText(body, "plain"))
 
     ctx = ssl.create_default_context()
+    if smtp.get("smtp_verify_certificate") == "false":  # still encrypted
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
     if port == 465:
         with smtplib.SMTP_SSL(host, port, context=ctx, timeout=20) as server:
             if username:
@@ -218,7 +222,8 @@ def _send_email(smtp: dict, recipients: str, subject: str, body: str) -> None:
 
 
 async def _get_smtp_settings(db: AsyncSession) -> dict:
-    keys = ["smtp_host", "smtp_port", "smtp_from", "smtp_username", "smtp_password"]
+    keys = ["smtp_host", "smtp_port", "smtp_from", "smtp_username", "smtp_password",
+            "smtp_verify_certificate"]
     result = await db.execute(
         select(GeneralSetting).where(GeneralSetting.key.in_(keys))
     )
