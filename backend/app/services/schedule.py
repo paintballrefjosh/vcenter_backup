@@ -1,6 +1,6 @@
 """When scheduled backups are due, and the hours in which they may start."""
 from datetime import datetime, time, timedelta, timezone
-from typing import Optional, Tuple
+from typing import NamedTuple, Optional, Tuple, Union
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -54,7 +54,12 @@ def may_start(group: Optional[BackupGroup], now: datetime, tz: ZoneInfo) -> bool
     return group is None or not has_hours(group) or current_window(group, now, tz) is not None
 
 
-def is_due(group: BackupGroup, last: Optional[BackupJob], every: timedelta, now: datetime, tz: ZoneInfo) -> bool:
+class LastRun(NamedTuple):
+    start_time: Optional[datetime]
+    end_time: Optional[datetime]
+
+
+def is_due(group: BackupGroup, last: Union[BackupJob, LastRun, None], every: timedelta, now: datetime, tz: ZoneInfo) -> bool:
     """Whether it's time for another backup, given the last good one and how often they should run."""
     window = None
     if has_hours(group):

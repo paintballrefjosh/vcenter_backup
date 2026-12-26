@@ -196,7 +196,6 @@ List all backup groups.
     "name": "Daily Incrementals",
     "retention_days": 30,
     "max_backups": 30,
-    "max_size_gb": 500,
     "incremental_freq_hours": 24,
     "full_backup_enabled": true,
     "full_freq_days": 7,
@@ -217,7 +216,6 @@ Create a backup group.
   "name": "Daily Incrementals",
   "retention_days": 30,
   "max_backups": 30,
-  "max_size_gb": 500,
   "incremental_freq_hours": 24,
   "full_backup_enabled": true,
   "full_freq_days": 7

@@ -85,7 +85,7 @@ vcenter_servers
   last_connected, created_at
 
 backup_groups
-  id, name, retention_days, max_backups, max_size_gb, incremental_freq_hours,
+  id, name, retention_days, max_backups, incremental_freq_hours,
   full_backup_enabled, full_freq_days, created_at
 
 backup_jobs

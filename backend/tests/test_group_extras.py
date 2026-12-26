@@ -163,6 +163,57 @@ async def test_schedule_respects_hours(app, monkeypatch):
     assert [(j.vm_id, j.scheduled) for j in await jobs(app)] == [(v, True) for v in 'pqrs']
 
 
+async def test_deleted_full_backup_still_counts(app, monkeypatch):
+    """Keeping 2 backups with a full one every 7 days used to give a full one every other day."""
+    async def no_files(db, job_id):
+        pass
+    monkeypatch.setattr(main.backup_service, 'delete_job_files', no_files)
+    await set_group(app, max_backups=2, full_freq_days=7, incremental_freq_hours=24)
+    async with app.sessions() as db:
+        for i in (2, 3, 4):
+            await db.delete(await db.get(VMBackupAssignment, i))
+        await db.commit()
+    kinds = []
+    for _ in range(16):                                      # a day passes, then the scheduler looks twice
+        async with app.sessions() as db:
+            for j in (await db.execute(select(BackupJob).where(BackupJob.vm_id == 'p'))).scalars():
+                j.start_time -= DAY
+                j.end_time -= DAY
+            a = await db.get(VMBackupAssignment, 1)
+            if a.last_full_end:
+                a.last_full_start -= DAY
+                a.last_full_end -= DAY
+            await db.commit()
+        monkeypatch.setattr(main, 'AsyncSessionLocal', app.sessions)
+        monkeypatch.setattr(main.backup_service, 'delete_job_files', no_files)
+        await schedule_once(monkeypatch)
+        new, = [j for j in await jobs(app) if j.status == JobStatus.pending]
+        kinds.append(new.type.value[0])
+        async with app.sessions() as db:
+            j = await db.get(BackupJob, new.id)
+            j.status, j.verified = JobStatus.success, True
+            j.start_time = j.end_time = datetime.now(timezone.utc).replace(tzinfo=None)
+            await db.commit()
+        monkeypatch.setattr(main, 'AsyncSessionLocal', app.sessions)
+        monkeypatch.setattr(main.backup_service, 'delete_job_files', no_files)
+        await schedule_once(monkeypatch)
+        kept = await jobs(app)
+        assert len(kept) <= 2 and not any(j.status == JobStatus.pending for j in kept)
+    assert ''.join(kinds) == 'fiiiiiifiiiiiifi'
+
+
+async def test_damaged_full_backup_does_not_count(app, monkeypatch):
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    ran_now = {'status': JobStatus.success, 'verified': True, 'start_time': now, 'end_time': now}
+    await add_job(app, 'p', damage='piece 3', **ran_now)
+    await add_job(app, 'p', type=JobType.incremental, **ran_now)
+    async with app.sessions() as db:
+        (await db.get(VMBackupAssignment, 1)).last_full_end = now
+        await db.commit()
+    await schedule_once(monkeypatch)
+    assert [j.type for j in await jobs(app) if j.vm_id == 'p' and j.status == JobStatus.pending] == [JobType.full]
+
+
 async def test_waiting_jobs_start_in_their_hours_and_hold_no_slot(app, monkeypatch):
     started = []
 

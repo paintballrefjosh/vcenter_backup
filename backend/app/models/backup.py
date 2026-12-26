@@ -25,7 +25,7 @@ class BackupGroup(Base):
     target_id = Column(Integer, ForeignKey("backup_targets.id", ondelete="SET NULL"), nullable=True)
     retention_days = Column(Integer, default=30, nullable=False)
     max_backups = Column(Integer, default=10, nullable=False)
-    max_size_gb = Column(Float, default=500.0, nullable=False)
+    max_size_gb = Column(Float, default=500.0, nullable=False)  # never had an effect; no longer used
     incremental_freq_hours = Column(Integer, default=24, nullable=False)
     full_backup_enabled = Column(Boolean, default=True, nullable=False)
     full_freq_days = Column(Integer, default=7, nullable=False)
@@ -94,6 +94,9 @@ class VMBackupAssignment(Base):
     vm_name = Column(String(255), nullable=False)
     vcenter_id = Column(Integer, ForeignKey("vcenter_servers.id", ondelete="CASCADE"), nullable=False)
     group_id = Column(Integer, ForeignKey("backup_groups.id", ondelete="CASCADE"), nullable=False)
+    # When the last good full backup ran, for after that backup has been deleted
+    last_full_start = Column(DateTime(timezone=True), nullable=True)
+    last_full_end = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

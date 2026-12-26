@@ -9,7 +9,6 @@ class BackupGroupBase(BaseModel):
     target_id: Optional[int] = None
     retention_days: int = 30
     max_backups: int = 10
-    max_size_gb: float = 500.0
     incremental_freq_hours: int = 24
     full_backup_enabled: bool = True
     full_freq_days: int = 7
@@ -29,7 +28,6 @@ class BackupGroupUpdate(BaseModel):
     target_id: Optional[int] = None
     retention_days: Optional[int] = None
     max_backups: Optional[int] = None
-    max_size_gb: Optional[float] = None
     incremental_freq_hours: Optional[int] = None
     full_backup_enabled: Optional[bool] = None
     full_freq_days: Optional[int] = None

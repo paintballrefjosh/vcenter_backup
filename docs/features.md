@@ -53,10 +53,9 @@ Create and manage named backup policies:
 | Name                   | Unique group identifier                          |
 | Retention Days         | How long to keep backup files. The newest backup of each VM is always kept |
 | Max Backups            | Maximum number of backup copies to retain        |
-| Max Size (GB)          | Storage cap for this group                       |
 | Incremental Freq (hrs) | How often to run incremental backups             |
 | Full Backup Enabled    | Toggle to enable/disable full backup schedule    |
-| Full Backup Freq (days)| How often to run full backups                    |
+| Full Backup Freq (days)| How often to run full backups. Counted from the last one, even if it has been deleted since |
 | Backup Hours           | Hours in which scheduled backups may start, in the display timezone. Backups that are running when they end continue; ones still waiting start the next day. Backups you start yourself run at any time |
 | Add New VMs            | Adds VMs that appear in vCenter from then on to this group. VMs that already existed are not added. Only one group can do this |
 

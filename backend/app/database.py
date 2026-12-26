@@ -192,3 +192,8 @@ async def init_db():
             "('app_backup_keep', '30', "
             "'Daily copies of this application''s own database to keep on each backup target (0 = make none)')"
         ))
+        for column in ("last_full_start", "last_full_end"):
+            await conn.execute(sqlalchemy.text(
+                "ALTER TABLE vm_backup_assignments "
+                f"ADD COLUMN IF NOT EXISTS {column} DATETIME"
+            ))

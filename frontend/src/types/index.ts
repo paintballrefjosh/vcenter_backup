@@ -73,7 +73,6 @@ export interface BackupGroup {
   target_id: number | null;
   retention_days: number;
   max_backups: number;
-  max_size_gb: number;
   incremental_freq_hours: number;
   full_backup_enabled: boolean;
   full_freq_days: number;
@@ -90,7 +89,6 @@ export interface BackupGroupCreate {
   target_id: number | null;
   retention_days: number;
   max_backups: number;
-  max_size_gb: number;
   incremental_freq_hours: number;
   full_backup_enabled: boolean;
   full_freq_days: number;
