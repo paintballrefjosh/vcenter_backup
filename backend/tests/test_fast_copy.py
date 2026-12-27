@@ -225,3 +225,22 @@ def test_memory_is_bounded_and_giving_up_ends_the_thread():
             assert resp.tell() <= (r.DEPTH + 2) * MB
             raise ValueError
     assert not r._thread.is_alive() and resp.closed
+
+
+# ── New encryption keys while a command ends ──
+
+@pytest.mark.parametrize('limit', [60_000, 120_000, 150_000, 180_000, 199_000])
+def test_connection_survives_new_keys_at_the_end_of_a_command(dest, limit):
+    """paramiko used to wait for itself when both happened together."""
+    data = os.urandom(200_000)
+    store(dest, 'a', data)
+    transport = dest.client.get_transport()
+    transport.clear_to_send_timeout = 2
+    transport.packetizer.REKEY_BYTES = limit
+    for _ in range(6):
+        r = dest.open_read('a')
+        assert isinstance(r, transfer._SSHStream)
+        assert drain(r, 50_000) == data
+        time.sleep(.05)
+        r.close()
+    assert transport.is_active()

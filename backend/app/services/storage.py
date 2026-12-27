@@ -9,9 +9,11 @@ import socket
 import shutil
 import subprocess
 import tempfile
+import threading
 from typing import List, Optional, Tuple
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+import paramiko
 from cryptography.fernet import Fernet, InvalidToken
 from app.models.settings import BackupTarget, TargetType
 from app.schemas.settings import BackupTargetRead
@@ -166,7 +168,6 @@ IDENTITY_CHANGED = "The server's identity has changed"
 
 
 def _parse_host_key(host_key: str):
-    import paramiko
     kind, data = host_key.split(" ", 1)
     return paramiko.PKey.from_type_string(kind, base64.b64decode(data))
 
@@ -182,7 +183,6 @@ def fetch_host_key(host: str, kind: Optional[str] = None) -> str:
     The public key a server identifies itself with. Doesn't sign in. A server
     can have several; `kind` asks for that type if it has one.
     """
-    import paramiko
     sock = socket.create_connection((host, SSH_PORT), timeout=15)
     transport = paramiko.Transport(sock)
     try:
@@ -198,12 +198,35 @@ def fetch_host_key(host: str, kind: Optional[str] = None) -> str:
         transport.close()
 
 
+class SSHTransport(paramiko.Transport):
+    """
+    Keys are renewed after every 512 MB. No other message may be sent meanwhile,
+    and paramiko waits for the end of it. But when the server closes a channel
+    just then, the thread that waits is the one that has to renew the keys, and
+    after 30 seconds the connection is lost. Here it sends its message afterwards.
+    """
+    def __init__(self, *args, **kwargs):
+        self._held_messages = []
+        super().__init__(*args, **kwargs)
+
+    def _send_user_message(self, data):
+        if threading.current_thread() is self and self.active and not self.clear_to_send.is_set():
+            self._held_messages.append(data)
+        else:
+            super()._send_user_message(data)
+
+    def _parse_newkeys(self, m):
+        super()._parse_newkeys(m)
+        held, self._held_messages = self._held_messages, []
+        for data in held:
+            self._send_message(data)
+
+
 def _ssh_connect(host: str, username: str, password: str, host_key: Optional[str]):
     """
     Return a connected paramiko SSHClient or raise with a descriptive message.
     The password is only sent to a server that has this host key.
     """
-    import paramiko
     if not host_key:
         raise OSError(f"The identity of {host} isn't known yet. It is learned when the target is next tested.")
     client = paramiko.SSHClient()
@@ -213,7 +236,7 @@ def _ssh_connect(host: str, username: str, password: str, host_key: Optional[str
     client.get_host_keys().add(name, key.get_name(), key)
     try:
         client.connect(host, port=SSH_PORT, username=username, password=password, timeout=15,
-                       look_for_keys=False, allow_agent=False)
+                       look_for_keys=False, allow_agent=False, transport_factory=SSHTransport)
     except paramiko.SSHException as e:
         client.close()
         # Also raised, as a plain SSHException, if it no longer has a key of this type

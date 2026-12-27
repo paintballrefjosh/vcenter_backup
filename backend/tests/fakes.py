@@ -9,6 +9,8 @@ from types import SimpleNamespace as NS
 
 import paramiko
 
+from app.services.storage import SSHTransport
+
 MB = 1024 * 1024
 
 
@@ -303,7 +305,7 @@ class SSHServer:
         c = paramiko.SSHClient()
         c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
         c.connect('127.0.0.1', port=self.port, username='u', password='p',
-                  look_for_keys=False, allow_agent=False)
+                  look_for_keys=False, allow_agent=False, transport_factory=SSHTransport)
         return c
 
     def close(self):
