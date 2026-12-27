@@ -188,6 +188,16 @@ class VM:
 # ── SFTP server ──────────────────────────────────────────────────────────────
 
 class _Handle(paramiko.SFTPHandle):
+    full_at = None   # the disk is full: blocks from this offset on are refused
+    on_write = None  # callback(offset) before a block is stored
+
+    def write(self, offset, data):
+        if _Handle.on_write:
+            _Handle.on_write(offset)
+        if _Handle.full_at is not None and offset + len(data) > _Handle.full_at:
+            return paramiko.SFTP_FAILURE
+        return super().write(offset, data)
+
     def stat(self): return paramiko.SFTPAttributes.from_stat(os.fstat(self.writefile.fileno()))
     def chattr(self, attr):
         self.writefile.flush()
