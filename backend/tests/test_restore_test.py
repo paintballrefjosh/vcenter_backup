@@ -67,6 +67,8 @@ class Temporary:
             file=[f(2, f'{self.path}.vmdk', 'diskDescriptor'), f(3, f'{self.path}-flat.vmdk', 'diskExtent')],
             disk=[NS(key=2000, chain=[NS(fileKey=[2, 3])])])
 
+    datastore = property(lambda self: [self.center.datastore])
+
     def RefreshStorageInfo(self): pass
 
     def PowerOn(self):
@@ -86,6 +88,7 @@ class Temporary:
             return task('folder not empty')
         self.destroyed += 1
         self.center.vms.remove(self)
+        self.center.folders[self.name] = list(self.center.remains)
         return task()
 
 
@@ -94,15 +97,34 @@ class Center:
         self.store, self.vms, self.made, self.extra_devices = env.store, [env.vm], [], []
         self.space = NS(freeSpace=80 * MB, capacity=100 * MB)
         self.refuse = 0
+        # What is left in the folder of a deleted VM, and how often deleting it has no effect
+        self.folders, self.remains, self.stubborn = {}, [], 0
+        self.datastore = NS(name='ds1', parent=NS(parent=vim.Datacenter('dc-1')), browser=NS(SearchDatastore_Task=self.search))
         self.on_start = self.boots
         env.vm.__class__ = Original
         env.vm.parent = NS(CreateVM_Task=self.create)
         env.vm.resourcePool = 'pool'
         env.vm.runtime.host = 'host'
         env.vm.datastore = [NS(name='ds1', summary=self.space)]
-        content = NS(rootFolder=None, viewManager=NS(
+        content = NS(rootFolder=None, fileManager=NS(DeleteDatastoreFile_Task=self.delete), viewManager=NS(
             CreateContainerView=lambda *a: NS(view=list(self.vms), Destroy=lambda: None)))
         self.si = NS(_stub=NS(host='vc:443', cookie='c'), RetrieveContent=lambda: content, CurrentTime=lambda: None)
+
+    def search(self, path, spec):
+        name = path.removeprefix('[ds1]').strip()
+        found = self.folders[name] if name else [n for n in self.folders if n in spec.matchPattern]
+        t = task()
+        t.info.result = NS(file=[NS(path=f) for f in found])
+        return t
+
+    def delete(self, path, datacenter):
+        name = path.removeprefix('[ds1] ')
+        assert name.startswith(rt.TEST_VM_PREFIX) and self.folders[name] == []
+        if self.stubborn:
+            self.stubborn -= 1
+        else:
+            del self.folders[name]
+        return task()
 
     @staticmethod
     def boots(vm): vm.guest = NS(toolsRunningStatus='guestToolsRunning', hostName='web')
@@ -255,7 +277,7 @@ async def test_only_marked_vms_are_ever_deleted(lab):
     for vm in [lab.env.vm, *foreign]:
         assert not rt.is_ours(vm)
         with pytest.raises(Exception, match='not a temporary VM'):
-            rt.remove(vm)
+            rt.remove(lab.si, vm)
     rt.remove_leftovers(lab.si)
     assert lab.vms == [lab.env.vm, *foreign]
 
@@ -266,7 +288,7 @@ async def test_vm_with_a_disk_from_elsewhere_is_not_deleted(lab):
     vm.config.hardware.device.append(disk(2001, VM.D, unit=1))
     lab.vms.append(vm)
     with pytest.raises(Exception, match="didn't give it"):
-        rt.remove(vm)
+        rt.remove(lab.si, vm)
     assert vm.destroyed == 1
 
 
@@ -346,3 +368,23 @@ async def test_waits_for_running_backups(lab, monkeypatch):
     assert lab.tester.status()['waiting'] == [1]
     lab.tester.stop(1)
     assert lab.tester.status()['waiting'] == []
+
+
+@pytest.mark.parametrize('stubborn', [0, 2])
+async def test_empty_folder_is_removed_too(lab, stubborn):
+    lab.stubborn = stubborn
+    assert (await lab.test()).restore_test_ok is True
+    assert lab.folders == {}
+
+
+async def test_folder_with_something_in_it_is_kept(lab):
+    lab.remains = ['someone-elses.vmdk']
+    assert (await lab.test()).restore_test_ok is True
+    assert list(lab.folders.values()) == [['someone-elses.vmdk']]
+
+
+async def test_other_folders_are_never_removed(lab):
+    lab.folders = {'web': [], rt.TEST_VM_PREFIX + '1': []}
+    for folder in ('[ds1] web/', f'[ds1] web/{rt.TEST_VM_PREFIX}1/', '[ds1] /'):
+        rt._remove_empty_folder(lab.si, lab.datastore, folder)
+    assert len(lab.folders) == 2

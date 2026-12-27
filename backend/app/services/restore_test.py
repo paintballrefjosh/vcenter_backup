@@ -110,7 +110,29 @@ def is_ours(vm) -> bool:
     return any(o.key == MARK and o.value == name for o in vm.config.extraConfig or [])
 
 
-def remove(vm) -> None:
+def _remove_empty_folder(si, datastore, folder: str) -> None:
+    """On NFS, vCenter can leave the folder of a VM that it deleted."""
+    place, name = transfer.split_datastore_path(folder.rstrip("/"))
+    if "/" in name or not name.startswith(TEST_VM_PREFIX):
+        return
+    datacenter = datastore.parent
+    while not isinstance(datacenter, vim.Datacenter):
+        datacenter = datacenter.parent
+    spec = vim.host.DatastoreBrowser.SearchSpec
+    for _ in range(3):
+        task = datastore.browser.SearchDatastore_Task(f"[{place}]", spec(matchPattern=[name]))
+        _wait_for_task(task, poll_interval=1)
+        if not any(f.path == name for f in task.info.result.file):
+            return
+        task = datastore.browser.SearchDatastore_Task(f"[{place}] {name}", spec(matchPattern=["*", ".*"]))
+        _wait_for_task(task, poll_interval=1)
+        if not task.info.result.file:
+            _wait_for_task(si.RetrieveContent().fileManager.DeleteDatastoreFile_Task(f"[{place}] {name}", datacenter))
+        time.sleep(POLL)
+    print(f"The folder [{place}] {name} of a temporary VM is still there")
+
+
+def remove(si, vm) -> None:
     """Delete a temporary VM with its files. Refuses any other VM."""
     if not is_ours(vm):
         raise Exception(f"{vm.name} is not a temporary VM of this application")
@@ -118,14 +140,22 @@ def remove(vm) -> None:
     for d in _disks(vm):
         if not d.backing.fileName.startswith(folder) or getattr(d.backing, "parent", None):
             raise Exception(f"{vm.name} has a disk that this application didn't give it")
+    place = transfer.split_datastore_path(folder)[0]
+    datastore = next((d for d in vm.datastore if d.name == place), None)
     _power_off_vm(vm)
     for attempt in (1, 2, 3):
         try:
-            return _wait_for_task(vm.Destroy_Task())
+            _wait_for_task(vm.Destroy_Task())
+            break
         except Exception:
             if attempt == 3:
                 raise
             time.sleep(POLL)
+    try:
+        if datastore:
+            _remove_empty_folder(si, datastore, folder)
+    except Exception as e:  # an empty folder is no reason to call a test failed
+        print(f"Could not remove the folder {folder}: {e}")
 
 
 def remove_leftovers(si) -> None:
@@ -144,7 +174,7 @@ def remove_leftovers(si) -> None:
         view.Destroy()
     for vm in vms:
         print(f"Removing temporary VM {vm.name} of an earlier restore test")
-        remove(vm)
+        remove(si, vm)
 
 
 def watch_start(vm, original, should_stop: Callable[[], bool]) -> Outcome:
@@ -235,7 +265,7 @@ def run_test(si, vm_id: str, open_storage: Callable, ctx, name: str, tracker: Pr
         storage.close()
         if temporary is not None:
             step("Deleting the temporary VM")
-            remove(temporary)
+            remove(si, temporary)
 
 
 # ── Which backup, and when ───────────────────────────────────────────────────
