@@ -1,12 +1,11 @@
 """Reading ahead, and writing to an SSH server without waiting for each reply."""
 import io
 import os
-import threading
 import time
 
 import pytest
 
-from app.models.backup import JobStatus, JobType
+from app.models.backup import BackupJob, JobStatus, JobType
 from app.services import transfer
 from app.services.transfer import CHUNK_SIZE, SSHDestination, _ReadAhead
 from tests import fakes
@@ -112,6 +111,71 @@ async def _is_ssh(env):  # noqa: F811
         return (await db.get(BackupTarget, 1)).type == TargetType.ssh
 
 
+# ── Reading backups back ──
+
+@pytest.fixture(params=[True, False])
+def commands(request, monkeypatch):
+    monkeypatch.setattr(fakes._Auth, 'commands', request.param)
+    return request.param
+
+
+def read_back(dest, name):
+    r = dest.open_read(name)
+    try:
+        assert isinstance(r, transfer._SSHStream) == fakes._Auth.commands
+        return drain(r, 300_000)
+    finally:
+        r.close()
+
+
+def test_stored_file_reads_back(dest, commands):
+    data = os.urandom(3 * MB + 5)
+    store(dest, "it's $x;.vmdk", data)
+    assert read_back(dest, "it's $x;.vmdk") == data
+
+
+def test_pieces_read_back_in_order(dest, commands):
+    parts = [os.urandom(100_000 + i) for i in range(12)]
+    dest.start_pieces('d')
+    for i in reversed(range(12)):
+        store(dest, transfer.piece_path('d', i), parts[i])
+    assert read_back(dest, 'd') == b''.join(parts)
+
+
+def test_empty_file_reads_back(dest):
+    store(dest, 'a', b'')
+    r = dest.open_read('a')
+    assert r.read(10) == b''
+
+
+def test_connection_lost_while_reading_is_an_error(dest, server, monkeypatch):
+    store(dest, 'a', os.urandom(40 * MB))
+    r = dest.open_read('a')
+    r.read(MB)
+    for t in server.transports:
+        t.close()
+    with pytest.raises(OSError):
+        drain(r, MB)
+
+
+@pytest.mark.parametrize('cbt', [False, True])
+async def test_restore_both_ways(env, commands, cbt):  # noqa: F811
+    if cbt:
+        await env.use_cbt()
+    env.vm.write_disk(os.urandom(2 * MB))
+    want = env.store.files[VM.F]
+    source = await env.run()
+    env.vm.write_disk(b'ruined')
+    async with env.sessions() as db:
+        db.add(BackupJob(id=99, group_id=1, vm_name='web', vm_id='uuid-1', vcenter_id=1,
+                         type=JobType.restore, source_job_id=source.id))
+        await db.commit()
+        await env.service.execute_restore(db, 99)
+    job = await env.job(99)
+    assert job.status == JobStatus.success, job.error_message
+    assert env.store.files[VM.F] == want
+
+
 # ── Reading ahead ──
 
 class Resp(io.BytesIO):
@@ -154,11 +218,10 @@ def test_read_error_arrives_after_the_data_before_it():
 
 def test_memory_is_bounded_and_giving_up_ends_the_thread():
     resp = Resp(bytes(60 * MB))
-    before = threading.active_count()
     with pytest.raises(ValueError):
         with _ReadAhead(resp) as r:
             r.read(MB)
             time.sleep(0.5)
             assert resp.tell() <= (r.DEPTH + 2) * MB
             raise ValueError
-    assert threading.active_count() == before and resp.closed
+    assert not r._thread.is_alive() and resp.closed
