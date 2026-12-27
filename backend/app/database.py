@@ -202,3 +202,9 @@ async def init_db():
             "('smtp_verify_certificate', 'true', "
             "'Check the certificate of the mail server. Turn off only for your own server with a self-signed one')"
         ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('daily_summary', 'true', "
+            "'Email a daily summary of the backups to everyone who gets alerts by email'), "
+            "('daily_summary_time', '08:00', 'Time of day to send the daily summary')"
+        ))

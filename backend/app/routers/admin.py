@@ -21,6 +21,7 @@ from app.schemas.settings import (
     BrowseRequest, BrowseEntry, BrowseResult,
 )
 from app.schemas.vcenter import VCenterCreate, VCenterUpdate, VCenterRead
+from app.services.summary import TIME_KEY, parse_time
 from app.services.vcenter import check_certificate, vcenter_service
 from app.models.user import User
 
@@ -219,7 +220,9 @@ async def get_settings(
     current_user: User = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await db.execute(select(GeneralSetting))
+    # A leading underscore marks what the application only remembers for itself
+    result = await db.execute(select(GeneralSetting).where(
+        ~GeneralSetting.key.startswith("_", autoescape=True)))
     return result.scalars().all()
 
 
@@ -231,6 +234,8 @@ async def update_setting(
     db: AsyncSession = Depends(get_db),
 ):
     value = data.value
+    if key == TIME_KEY and not parse_time(value):
+        raise HTTPException(status_code=400, detail="Enter a time such as 08:00")
     if key in SECRET_SETTINGS and value:
         value = encrypt_value(value)
         if len(value) > 1024:

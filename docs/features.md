@@ -177,6 +177,8 @@ Toggle-based configuration for four alert types:
 | Storage Warning       | Target utilization exceeds threshold %     |
 | vCenter Disconnected  | A vCenter server connection is lost, or a certificate is about to expire |
 
+**Daily summary.** Once a day everyone who gets alerts by email also gets a summary: VMs without a recent backup and open problems first, then the last 24 hours and the free space. Alerts only report problems, so if the application itself stops, the missing summary is what tells you. Settings > General has a switch for it (`daily_summary`) and its time (`daily_summary_time`, in the display timezone).
+
 A certificate is reported 30 days before it expires, again at 7 days, and when it has expired. This covers every active vCenter, whether or not "Verify certificate" is on, and a certificate you gave this application for HTTPS (from 28 days). The one it makes itself is replaced automatically. Certificates that live less than 90 days are reported later, in the last third of their lifetime.
 
 Each alert supports:

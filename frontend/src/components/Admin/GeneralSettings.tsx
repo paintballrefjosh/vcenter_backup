@@ -121,7 +121,7 @@ export default function GeneralSettings() {
   };
 
   const PASSWORD_KEYS = ['smtp_password'];
-  const SWITCH_KEYS = ['smtp_verify_certificate'];
+  const SWITCH_KEYS = ['smtp_verify_certificate', 'daily_summary'];
   const lastSmtp = settings.filter((s) => s.key.startsWith('smtp_')).pop()?.key;
 
   const startEdit = (setting: GeneralSetting) => {
@@ -152,8 +152,9 @@ export default function GeneralSettings() {
       if (key === 'timezone' && editValue) setTimezone(editValue);
       setToast({ message: 'Setting updated', type: 'success' });
       cancelEdit();
-    } catch {
-      setToast({ message: 'Failed to update setting', type: 'error' });
+    } catch (err: any) {
+      const detail = err.response?.data?.detail;
+      setToast({ message: typeof detail === 'string' ? detail : 'Failed to update setting', type: 'error' });
     }
   };
 
@@ -230,6 +231,7 @@ export default function GeneralSettings() {
                     />
                   ) : (
                     <input
+                      type={setting.key === 'daily_summary_time' ? 'time' : 'text'}
                       className="input text-sm w-48"
                       value={editValue}
                       onChange={(e) => setEditValue(e.target.value)}
