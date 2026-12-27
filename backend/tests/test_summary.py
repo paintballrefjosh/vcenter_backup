@@ -173,3 +173,16 @@ async def test_setting(app):
     await summary.DailySummary().run_once(EIGHT)
     keys = [s['key'] for s in (await app.http.get(url, headers=h)).json()]
     assert 'daily_summary_time' in keys and not any(k.startswith('_') for k in keys)
+
+
+async def test_last_restore_test_is_included(app):
+    async with app.sessions() as db:
+        assert 'restore test' not in (await summary.build(db, EIGHT))[1].lower()
+        for id, ok, days in ((1, True, 9), (2, False, 2), (3, None, 1)):
+            db.add(VMBackupAssignment(
+                id=id, vm_id=f'u{id}', vm_name=f'vm{id}', vcenter_id=1, group_id=1, restore_test_ok=ok,
+                restore_tested_at=EIGHT.replace(tzinfo=None) - timedelta(days=days), restore_test_text=f'text{id}'))
+        await db.commit()
+        text = (await summary.build(db, EIGHT))[1]
+    assert 'vm2: FAILED' in text and 'text2' in text
+    assert 'vm1: passed' not in text and 'text3' not in text

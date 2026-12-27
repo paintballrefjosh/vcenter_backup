@@ -263,3 +263,10 @@ export interface CheckStatus {
   running: (CheckedVM & { percent: number }) | null;
   waiting: CheckedVM[];
 }
+
+// ---- Restore tests ----
+export interface RestoreTests {
+  running: { assignment_id: number; step: string; percent: number | null } | null;
+  waiting: number[];
+  results: Record<string, { at: string; ok: boolean | null; text: string | null }>;
+}

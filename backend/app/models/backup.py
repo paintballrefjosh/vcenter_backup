@@ -97,6 +97,11 @@ class VMBackupAssignment(Base):
     # When the last good full backup ran, for after that backup has been deleted
     last_full_start = Column(DateTime(timezone=True), nullable=True)
     last_full_end = Column(DateTime(timezone=True), nullable=True)
+    # The last restore test. ok is None if the VM could not be tested.
+    restore_tested_at = Column(DateTime(timezone=True), nullable=True)
+    restore_test_ok = Column(Boolean, nullable=True)
+    restore_test_text = Column(String(1024), nullable=True)
+    restore_test_job_id = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

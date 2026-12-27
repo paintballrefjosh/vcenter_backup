@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { FolderSearch, HardDriveDownload } from 'lucide-react';
-import { BackupJob, CheckStatus, VMBackupAssignment } from '../../types';
+import { BackupJob, CheckStatus, RestoreTests, VMBackupAssignment } from '../../types';
 import api, { apiError } from '../../services/api';
 import { useTimezone } from '../../context/TimezoneContext';
 import { formatBytes, formatDateTime, formatDistanceToNow } from '../../utils/format';
@@ -33,6 +33,7 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
   const [failed, setFailed] = useState(false);
   const [checks, setChecks] = useState<CheckStatus | null>(null);
   const [checkError, setCheckError] = useState('');
+  const [tests, setTests] = useState<RestoreTests | null>(null);
   const [filesOf, setFilesOf] = useState<BackupJob | null>(null);
 
   const load = useCallback(() => {
@@ -43,6 +44,7 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
       })
       .catch(() => setFailed(true));
     api.get<CheckStatus>('/backups/checks').then((r) => setChecks(r.data)).catch(() => {});
+    api.get<RestoreTests>('/backups/restore-tests').then((r) => setTests(r.data)).catch(() => {});
   }, [assignment.vm_id, assignment.vm_name]);
 
   const check = async () => {
@@ -52,6 +54,17 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
       load();
     } catch (e) {
       setCheckError(apiError(e, 'Could not start the check'));
+    }
+  };
+
+  const testRestore = async (start: boolean) => {
+    setCheckError('');
+    try {
+      const url = `/backups/assignments/${assignment.id}/restore-test`;
+      await (start ? api.post(url) : api.delete(url));
+      load();
+    } catch (e) {
+      setCheckError(apiError(e, start ? 'Could not start the restore test' : 'Could not stop the restore test'));
     }
   };
 
@@ -73,6 +86,9 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
   const isThis = (vm: { vcenter_id: number; vm_id: string }) => vm.vcenter_id === assignment.vcenter_id && vm.vm_id === assignment.vm_id;
   const checking = checks?.running && isThis(checks.running) ? checks.running : null;
   const waiting = !!checks?.waiting.some(isThis);
+  const testing = tests?.running?.assignment_id === assignment.id ? tests.running : null;
+  const testWaiting = !!tests?.waiting.includes(assignment.id);
+  const tested = tests?.results[assignment.id];
   const restore = jobs.find((j) => j.type === 'restore');
 
   return (
@@ -81,6 +97,12 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
       {restore && (
         <p className={`text-xs py-1.5 ${restore.status === 'failed' ? 'text-red-400' : restore.status === 'success' ? 'text-gray-400' : 'text-blue-400'}`}>
           {restoreText(restore)}
+        </p>
+      )}
+      {tested && !testing && (
+        <p className={`text-xs py-1.5 ${tested.ok === false ? 'text-red-400' : tested.ok ? 'text-gray-400' : 'text-amber-400'}`}
+          title={formatDateTime(tested.at, timezone)}>
+          Restore test {tested.ok === false ? 'failed' : tested.ok ? 'passed' : 'without a result'} {formatDistanceToNow(tested.at)}: {tested.text}
         </p>
       )}
       {backups.length === 0 && <p className="text-xs text-gray-500 py-1.5">There are no backups to restore yet.</p>}
@@ -120,7 +142,7 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
           </li>
         ))}
       </ul>
-      <div className="flex items-center gap-3 py-1.5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 py-1.5">
         {backups.length > MAX_SHOWN && <span className="text-xs text-gray-500">{backups.length - MAX_SHOWN} older not shown</span>}
         {history}
         {checking ? <span className="text-xs text-blue-400">Checking for damage, {checking.percent}%</span>
@@ -128,6 +150,20 @@ export default function VMBackups({ assignment, canRestore, onRestore, refresh }
             : canRestore && backups.some((j) => j.has_checksums) && (
               <button onClick={check} className="text-xs text-primary-400 hover:text-primary-300">Check for damage</button>
             )}
+        {testing || testWaiting ? (
+          <>
+            <span className={`text-xs ${testing ? 'text-blue-400' : 'text-gray-400'}`}>
+              {testing ? `Restore test: ${testing.step}${testing.percent === null ? '' : `, ${testing.percent}%`}`
+                : 'Restore test starts when no backup is running'}
+            </span>
+            {canRestore && <button onClick={() => testRestore(false)} className="text-xs text-primary-400 hover:text-primary-300">Stop test</button>}
+          </>
+        ) : canRestore && backups.length > 0 && (
+          <button onClick={() => testRestore(true)} className="text-xs text-primary-400 hover:text-primary-300"
+            title="Restores the newest backup into a temporary VM without a network, starts it, and deletes it again. This VM is not touched.">
+            Test restore
+          </button>
+        )}
         {checkError && <span className="text-xs text-red-400">{checkError}</span>}
       </div>
     </div>

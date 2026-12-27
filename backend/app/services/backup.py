@@ -374,6 +374,8 @@ class BackupService:
         self._stopping: set[int] = set()
         # Backups being checked for damage. They must not be deleted meanwhile.
         self.checking: set[int] = set()
+        # The backup of a running restore test
+        self.testing: set[int] = set()
         self.browsing: Counter[int] = Counter()  # backups whose files are being read
 
     async def stop_job(self, db: AsyncSession, job_id: int) -> None:
@@ -439,7 +441,7 @@ class BackupService:
                 del self._busy_vms[key]
 
     async def backups_in_use(self, db: AsyncSession) -> set[int]:
-        """IDs of backups that a check, or a queued or running restore, depends on."""
+        """IDs of backups that a check or test, or a queued or running restore, depends on."""
         result = await db.execute(
             select(BackupJob.source_job_id).where(
                 BackupJob.type == JobType.restore,
@@ -447,7 +449,7 @@ class BackupService:
                 BackupJob.source_job_id.is_not(None),
             ))
         return set(result.scalars().all()) | set(self._restore_sources.values()) | self.checking \
-            | {i for i, n in self.browsing.items() if n > 0}
+            | self.testing | {i for i, n in self.browsing.items() if n > 0}
 
     @staticmethod
     def _storage_for(target: BackupTarget, job: BackupJob, prev_job: Optional[BackupJob] = None):

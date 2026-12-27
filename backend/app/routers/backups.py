@@ -12,6 +12,7 @@ from app.services.auth import get_current_admin, get_current_user
 from app.services.vcenter import vcenter_service
 from app.services.backup import backup_service
 from app.services.checks import backup_checker
+from app.services.restore_test import restore_tester
 from app.services.file_restore import FileRestoreError, file_restore
 from app.websockets.manager import backup_manager
 from app.models.backup import BackupGroup, BackupJob, VMBackupAssignment, JobStatus, JobType
@@ -209,6 +210,38 @@ async def current_checks(current_user: User = Depends(get_current_user)):
     return backup_checker.status()
 
 
+@router.post("/assignments/{assignment_id}/restore-test", status_code=status.HTTP_202_ACCEPTED)
+async def test_restore(
+    assignment_id: int,
+    current_user: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Restore the VM's newest backup into a temporary VM, as soon as no backup is running."""
+    assignment = await db.get(VMBackupAssignment, assignment_id)
+    if not assignment:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+    if not await restore_tester.request(db, assignment):
+        raise HTTPException(status_code=400, detail="This VM has no good backup to test yet")
+
+
+@router.delete("/assignments/{assignment_id}/restore-test", status_code=status.HTTP_204_NO_CONTENT)
+async def stop_restore_test(assignment_id: int, current_user: User = Depends(get_current_admin)):
+    restore_tester.stop(assignment_id)
+
+
+@router.get("/restore-tests")
+async def restore_tests(
+    current_user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The running test, those that were asked for, and the last result of each VM."""
+    tested = (await db.execute(select(VMBackupAssignment).where(
+        VMBackupAssignment.restore_tested_at.is_not(None)))).scalars()
+    return {**restore_tester.status(), "results": {
+        a.id: {"at": a.restore_tested_at, "ok": a.restore_test_ok, "text": a.restore_test_text}
+        for a in tested}}
+
+
 @router.put("/assignments/{assignment_id}", response_model=VMBackupAssignmentRead)
 async def update_assignment(
     assignment_id: int,
@@ -288,7 +321,7 @@ async def delete_job(
     if job.status == JobStatus.running:
         raise HTTPException(status_code=400, detail="The job is still running. Stop it first.")
     if job_id in await backup_service.backups_in_use(db):
-        raise HTTPException(status_code=400, detail="A restore or a check is using this backup")
+        raise HTTPException(status_code=400, detail="A restore, a test or a check is using this backup")
     try:
         await backup_service.delete_job_files(db, job_id)
     except ValueError as e:
