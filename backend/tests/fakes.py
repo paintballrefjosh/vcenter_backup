@@ -257,7 +257,12 @@ class _Auth(paramiko.ServerInterface):
     def get_allowed_auths(self, u): return 'password'
     def check_channel_request(self, kind, chanid): return paramiko.OPEN_SUCCEEDED
 
+    commands = True   # False: only SFTP is allowed
+
     def check_channel_exec_request(self, channel, command):
+        if not _Auth.commands:
+            return False
+
         def run():
             done = subprocess.run(command, shell=True, stdout=subprocess.PIPE)
             channel.sendall(done.stdout)

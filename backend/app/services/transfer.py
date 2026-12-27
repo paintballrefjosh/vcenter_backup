@@ -223,14 +223,14 @@ def previous_change_id(record, disk: DiskInfo) -> Optional[str]:
 
 class _ReadAhead:
     """
-    Keeps downloading in a thread while the caller stores what has arrived, so
-    that neither waits for the other. Holds at most DEPTH + 2 chunks in memory.
+    Keeps reading in a thread while the caller stores what has arrived, so that
+    neither waits for the other. Holds at most DEPTH + 2 chunks in memory.
     With a length, reads that much of the response and ignores the rest.
     """
     DEPTH = 16
 
     def __init__(self, resp, length: Optional[int] = None):
-        self.headers = resp.headers
+        self.headers = getattr(resp, 'headers', None)
         self._resp, self._length = resp, length
         self._queue: queue.Queue = queue.Queue(self.DEPTH)
         self._stop = threading.Event()
@@ -670,6 +670,39 @@ class _SFTPReader:
         self.f.close()
 
 
+class _SSHStream:
+    """
+    Reads files through a command on the server. Faster than SFTP, where every
+    32 KB is a request of its own.
+    """
+    def __init__(self, client, command: str, name: str):
+        self.name = name
+        self.channel = client.get_transport().open_session()
+        self.channel.exec_command(f"{command} 2>/dev/null")
+        self.first = self._recv(CHUNK_SIZE)
+
+    def _recv(self, n: int) -> bytes:
+        data = bytearray()
+        while len(data) < n:
+            part = self.channel.recv(n - len(data))
+            if not part:
+                # The end, a file that can't be read, or a lost connection
+                if self.channel.recv_exit_status() != 0:
+                    raise OSError(f"Reading {self.name} from the backup server failed")
+                break
+            data += part
+        return bytes(data)
+
+    def read(self, n: int) -> bytes:
+        if self.first:
+            out, self.first = self.first[:n], self.first[n:]
+            return out
+        return self._recv(n)
+
+    def close(self) -> None:
+        self.channel.close()
+
+
 class _SFTPRandom:
     def __init__(self, f):
         self.f = f
@@ -741,6 +774,21 @@ class SSHDestination(_PiecesMixin):
     def open_file(self, name: str, previous: bool = False) -> _SFTPReader:
         path = f"{self.prev_dir if previous else self.job_dir}/{name}"
         return _SFTPReader(self.sftp.file(path, 'rb'), self.sftp.stat(path).st_size)
+
+    def open_read(self, name: str):
+        stored = shlex.quote(f"{self.job_dir}/{name}")
+        command = f"cat -- {stored}"
+        if name + PIECES_SUFFIX in self._scan()[1]:
+            # In order, as all names have 7 digits
+            command = f"cd -- {shlex.quote(f'{self.job_dir}/{name}{PIECES_SUFFIX}')} && cat {'[0-9]' * 7}"
+        try:
+            stream = _SSHStream(self.client, command, name)
+            if stream.first:
+                return stream
+            stream.close()
+        except Exception as e:  # for example a server that only allows SFTP
+            print(f"Reading {name} over SFTP instead: {e}")
+        return super().open_read(name)
 
     def _run(self, command: str) -> tuple[int, bytes]:
         """Run a command on the backup server. Returns its exit status and output."""
@@ -1219,11 +1267,8 @@ def run_restore(source: DatastoreSource, storage, items: List[RestoreItem], trac
             tracker.check()
 
     for item in items:
-        reader = storage.open_read(item.backup_name)
-        try:
+        with _ReadAhead(storage.open_read(item.backup_name), item.size) as reader:
             source.put(item.vmware_path, reader, item.size, on_bytes)
-        finally:
-            reader.close()
         size = source.size(item.vmware_path)
         if size != item.size:
             raise Exception(
