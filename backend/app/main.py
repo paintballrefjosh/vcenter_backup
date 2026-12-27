@@ -10,6 +10,7 @@ from app.models.user import User
 from app.models.backup import BackupJob, BackupGroup, KnownVM, VMBackupAssignment, JobStatus, JobType
 from app.models.vcenter import VCenterServer
 from app.models.settings import SECRET_SETTINGS, AlertConfig, AlertType, GeneralSetting
+from app.services import certificates
 from app.services.alerts import notify, resolve
 from app.services.app_backup import app_backup
 from app.services.auth import get_password_hash
@@ -428,6 +429,7 @@ async def lifespan(app: FastAPI):
     check_task = asyncio.create_task(backup_checker.run())
     app_backup_task = asyncio.create_task(app_backup.run())
     file_restore_task = asyncio.create_task(file_restore.run())
+    certificates_task = asyncio.create_task(certificates.run())
     yield
     # Shutdown
     poller_task.cancel()
@@ -437,8 +439,9 @@ async def lifespan(app: FastAPI):
     check_task.cancel()
     app_backup_task.cancel()
     file_restore_task.cancel()
+    certificates_task.cancel()
     for task in (poller_task, executor_task, scheduler_task, new_vm_task, check_task, app_backup_task,
-                 file_restore_task):
+                 file_restore_task, certificates_task):
         try:
             await task
         except asyncio.CancelledError:

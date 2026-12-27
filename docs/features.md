@@ -175,7 +175,9 @@ Toggle-based configuration for four alert types:
 | Backup Complete       | Any backup job finishes successfully       |
 | Backup Failed         | Any backup job fails                       |
 | Storage Warning       | Target utilization exceeds threshold %     |
-| vCenter Disconnected  | A vCenter server connection is lost        |
+| vCenter Disconnected  | A vCenter server connection is lost, or a certificate is about to expire |
+
+A certificate is reported 30 days before it expires, again at 7 days, and when it has expired. This covers every active vCenter, whether or not "Verify certificate" is on, and a certificate you gave this application for HTTPS (from 28 days). The one it makes itself is replaced automatically. Certificates that live less than 90 days are reported later, in the last third of their lifetime.
 
 Each alert supports:
 - Enable/disable toggle
