@@ -27,11 +27,13 @@ import hashlib
 import http.client
 import io
 import os
+import queue
 import re
 import shlex
 import shutil
 import ssl
 import stat
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -218,6 +220,68 @@ def previous_change_id(record, disk: DiskInfo) -> Optional[str]:
 
 
 # ── Source: vCenter datastore over HTTPS ──────────────────────────────────────
+
+class _ReadAhead:
+    """
+    Keeps downloading in a thread while the caller stores what has arrived, so
+    that neither waits for the other. Holds at most DEPTH + 2 chunks in memory.
+    With a length, reads that much of the response and ignores the rest.
+    """
+    DEPTH = 16
+
+    def __init__(self, resp, length: Optional[int] = None):
+        self.headers = resp.headers
+        self._resp, self._length = resp, length
+        self._queue: queue.Queue = queue.Queue(self.DEPTH)
+        self._stop = threading.Event()
+        self._buf = memoryview(b'')
+        self._ended = False
+        self._thread = threading.Thread(target=self._fetch, daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> None:
+        while not self._stop.is_set():
+            try:
+                return self._queue.put(item, timeout=0.5)
+            except queue.Full:
+                pass
+
+    def _fetch(self) -> None:
+        left = self._length
+        try:
+            while left != 0 and not self._stop.is_set():
+                chunk = self._resp.read(CHUNK_SIZE if left is None else min(CHUNK_SIZE, left))
+                if not chunk:
+                    break
+                if left is not None:
+                    left -= len(chunk)
+                self._put(chunk)
+            self._put(b'')
+        except BaseException as e:
+            self._put(e)
+        finally:
+            # Here, as closing it from another thread would wait for the read
+            self._resp.close()
+
+    def read(self, n: int) -> bytes:
+        """Up to n bytes, b'' at the end."""
+        if not self._buf and not self._ended:
+            item = self._queue.get()
+            if isinstance(item, BaseException):
+                self._ended = True
+                raise item
+            self._ended = not item
+            self._buf = memoryview(item)
+        out, self._buf = self._buf[:n], self._buf[n:]
+        return bytes(out)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_) -> None:
+        self._stop.set()
+        self._thread.join(10)
+
 
 class DatastoreSource:
     def __init__(self, base_url: str, cookie: str, dc_name: str, ctx: ssl.SSLContext):
@@ -474,6 +538,26 @@ class _FileWriter:
         self.f.close()
 
 
+class _SFTPWriter(_FileWriter):
+    """
+    Sends blocks without waiting for the server to confirm each one, which is
+    several times faster. finish() checks all of the confirmations: paramiko
+    itself drops those still outstanding when a file is closed, so a full disk
+    would go unnoticed, and truncate() would even give the file the right size.
+    """
+    def __init__(self, f):
+        super().__init__(f)
+        f.set_pipelined(True)
+
+    def finish(self, total_size: int) -> None:
+        self.f.flush()
+        while self.f._reqs:
+            # Raises an error if that block was not stored
+            self.f.sftp._read_response(self.f._reqs.popleft())
+        self.f.set_pipelined(False)
+        super().finish(total_size)
+
+
 class _LocalRandom:
     """Reads any part of a file. The other destinations have the same."""
     def __init__(self, path: str):
@@ -624,7 +708,7 @@ class SSHDestination(_PiecesMixin):
 
     def create(self, name: str) -> _FileWriter:
         # 'x' refuses to open an existing file, which could be a hardlink.
-        return _FileWriter(self.sftp.file(f"{self.job_dir}/{name}", 'wbx'))
+        return _SFTPWriter(self.sftp.file(f"{self.job_dir}/{name}", 'wbx'))
 
     def stored_size(self, name: str) -> int:
         return self.sftp.stat(f"{self.job_dir}/{name}").st_size
@@ -865,7 +949,7 @@ def _copy_file(source: DatastoreSource, dest, item: BackupFile,
     Copy one file, verify it arrived whole and add its checksum to sums.
     Returns (logical size, bytes actually written excluding zero blocks).
     """
-    with source.open(item.vmware_path) as resp:
+    with _ReadAhead(source.open(item.vmware_path)) as resp:
         header = resp.headers.get('Content-Length')
         expected = int(header) if header is not None else None
         writer = dest.create(item.filename)
@@ -961,7 +1045,7 @@ def _copy_pieces(source: DatastoreSource, dest, item: BackupFile, size: int,
     for first, end in runs:
         start = first * PIECE_SIZE
         length = min(size, end * PIECE_SIZE) - start
-        with source.open_at(item.vmware_path, start, length, size) as resp:
+        with _ReadAhead(source.open_at(item.vmware_path, start, length, size), length) as resp:
             for i in range(first, end):
                 piece_size = min(PIECE_SIZE, size - i * PIECE_SIZE)
                 writer = dest.create(piece_path(name, i))
