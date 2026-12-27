@@ -208,3 +208,14 @@ async def init_db():
             "'Email a daily summary of the backups to everyone who gets alerts by email'), "
             "('daily_summary_time', '08:00', 'Time of day to send the daily summary')"
         ))
+        for column in ("restore_tested_at DATETIME", "restore_test_ok BOOLEAN",
+                       "restore_test_text VARCHAR(1024)", "restore_test_job_id INT"):
+            await conn.execute(sqlalchemy.text(
+                f"ALTER TABLE vm_backup_assignments ADD COLUMN IF NOT EXISTS {column}"
+            ))
+        await conn.execute(sqlalchemy.text(
+            "INSERT IGNORE INTO general_settings (`key`, `value`, `description`) VALUES "
+            "('restore_test', 'false', "
+            "'Test regularly that backups can be restored: into a temporary VM without a network, deleted afterwards'), "
+            "('restore_test_days', '7', 'Days between restore tests. Each one tests the VM tested longest ago')"
+        ))

@@ -121,7 +121,7 @@ export default function GeneralSettings() {
   };
 
   const PASSWORD_KEYS = ['smtp_password'];
-  const SWITCH_KEYS = ['smtp_verify_certificate', 'daily_summary'];
+  const SWITCH_KEYS = ['smtp_verify_certificate', 'daily_summary', 'restore_test'];
   const lastSmtp = settings.filter((s) => s.key.startsWith('smtp_')).pop()?.key;
 
   const startEdit = (setting: GeneralSetting) => {

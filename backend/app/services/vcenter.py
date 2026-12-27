@@ -18,6 +18,10 @@ except ImportError:
     PYVMOMI_AVAILABLE = False
 
 
+# Name of the VMs that services/restore_test.py makes and deletes again
+TEST_VM_PREFIX = "vcbackup-restore-test-"
+
+
 def ssl_context(verify: bool, ca_certificate: Optional[str] = None) -> ssl.SSLContext:
     """
     For every connection to a vCenter. With `verify`, its certificate must be
@@ -139,6 +143,8 @@ class VCenterService:
                 summary = vm.summary
                 config = summary.config
                 runtime = summary.runtime
+                if (config.name or "").startswith(TEST_VM_PREFIX):
+                    continue
                 vms.append(VMInfo(
                     vm_id=config.uuid or str(vm._moId),
                     name=config.name,

@@ -158,6 +158,15 @@ The newest 30 copies are kept. `app_backup_keep` in General Settings changes tha
 
 The copies contain password hashes. The passwords of vCenter servers, targets and the mail server in them are encrypted with `SECRET_KEY`, which is not part of the copy. Keep your `.env` file somewhere safe too.
 
+### Restore tests
+A restore test proves that a backup really works. It restores the newest backup of a VM into a temporary VM, starts it, waits until its operating system reports through VMware Tools, and deletes it.
+
+- The temporary VM has the same kind of hardware, at most 4 CPUs and 8 GB of memory, and no network card, so it can't get in the way of the original. The original is not touched
+- Turn on `restore_test` in Settings > General for regular tests. Every `restore_test_days` days one VM is tested, always the one tested longest ago. "Test restore" under a VM on the Backups page tests it right away
+- A test starts while no backup is running. Its data is read from the target and written to the VM's datastore, which must keep 10% free
+- A failure is reported like a failed backup. If the application is stopped during a test, it deletes the temporary VM when it starts again
+- Encrypted VMs, VMs with a virtual TPM and VMs that have a snapshot can't be tested. If the original doesn't run VMware Tools, the test can't tell whether the operating system started
+
 ### vCenter Servers
 Configure VMware vCenter connections:
 - Display name, hostname, port (default 443)

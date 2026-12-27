@@ -12,7 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
-from app.models.backup import BackupJob, JobStatus, JobType
+from app.models.backup import BackupJob, JobStatus, JobType, VMBackupAssignment
 from app.models.settings import AlertConfig, AlertType, BackupTarget, GeneralSetting, Notification
 from app.services.alerts import notify, resolve, send_email
 from app.services.backup import CANCELLED_MESSAGE
@@ -109,6 +109,15 @@ async def build(db: AsyncSession, now: datetime) -> Tuple[str, str]:
         gone = "" if j.vm_id in names else ", no longer in a group"
         lines.append(f"  {j.vm_name}: {_when(j.end_time, tz)}, {kind}, "
                      f"{_size(j.size_bytes or 0)} in {_length(j)}{gone}")
+
+    test = (await db.execute(select(VMBackupAssignment).where(
+        VMBackupAssignment.restore_test_ok.is_not(None))
+        .order_by(VMBackupAssignment.restore_tested_at.desc()).limit(1))).scalar_one_or_none()
+    if test:
+        section("Last restore test")
+        lines.append(f"{test.vm_name}: {'passed' if test.restore_test_ok else 'FAILED'}, "
+                     f"{_when(test.restore_tested_at, tz)}")
+        lines.append(f"    {test.restore_test_text}")
 
     section("Storage")
     for row, t in targets:
